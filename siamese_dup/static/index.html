@@ -1,0 +1,1766 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>DupFinder</title>
+  <style>
+    :root {
+      --bg: #0f0f11;
+      --sidebar: #141417;
+      --surface: #18181c;
+      --hover: #222227;
+      --line: #27272c;
+      --line-soft: #1f1f24;
+      --text: #f4f4f5;
+      --muted: #8b8b96;
+      --subtle: #62626d;
+      --primary-bg: #f4f4f5;
+      --primary-fg: #0f0f11;
+      --keep: #34d399;
+      --warn: #fbbf24;
+      --danger: #f87171;
+      --danger-soft: rgba(248, 113, 113, 0.12);
+      --radius: 10px;
+    }
+
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      height: 100%;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+      font-size: 13.5px;
+      line-height: 1.45;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    button, input, select, textarea {
+      font: inherit;
+      color: inherit;
+    }
+
+    .mono {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, monospace;
+      font-size: 12px;
+    }
+
+    /* App Shell */
+    .shell {
+      display: grid;
+      grid-template-columns: 272px minmax(0, 1fr);
+      min-height: 100vh;
+    }
+
+    @media (max-width: 860px) {
+      .shell { grid-template-columns: 1fr; }
+      aside.sidebar { border-right: none; border-bottom: 1px solid var(--line); height: auto; position: static; }
+    }
+
+    /* Sidebar */
+    aside.sidebar {
+      position: sticky;
+      top: 0;
+      height: 100vh;
+      overflow-y: auto;
+      background: var(--sidebar);
+      border-right: 1px solid var(--line);
+      padding: 20px 16px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 24px;
+    }
+
+    .wordmark {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 4px;
+    }
+
+    .wordmark-left {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      font-weight: 650;
+      font-size: 14.5px;
+      letter-spacing: -0.015em;
+    }
+
+    .status-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--subtle);
+      flex-shrink: 0;
+    }
+    .status-dot.ready { background: var(--keep); }
+    .status-dot.warn { background: var(--warn); }
+
+    .model-tag {
+      font-size: 11px;
+      color: var(--subtle);
+      font-weight: 500;
+    }
+
+    .side-section {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .side-label {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 4px;
+      font-size: 11px;
+      font-weight: 560;
+      color: var(--subtle);
+      letter-spacing: 0.03em;
+      text-transform: uppercase;
+    }
+
+    .folder-items {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      max-height: 210px;
+      overflow-y: auto;
+    }
+
+    .folder-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 6px 8px;
+      border-radius: 7px;
+      font-size: 12.5px;
+      color: var(--text);
+    }
+    .folder-row:hover { background: var(--hover); }
+    .folder-row span {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      direction: rtl;
+      text-align: left;
+    }
+
+    .icon-btn {
+      background: transparent;
+      border: none;
+      color: var(--subtle);
+      cursor: pointer;
+      padding: 2px 5px;
+      border-radius: 5px;
+      font-size: 14px;
+      line-height: 1;
+    }
+    .icon-btn:hover { color: var(--text); background: var(--surface); }
+
+    .side-link {
+      background: transparent;
+      border: none;
+      color: var(--muted);
+      cursor: pointer;
+      padding: 6px 8px;
+      border-radius: 7px;
+      font-size: 12.5px;
+      text-align: left;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      width: 100%;
+    }
+    .side-link:hover { color: var(--text); background: var(--hover); }
+    .side-link.active { color: var(--text); background: var(--surface); }
+
+    .side-field {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .side-field label {
+      font-size: 11.5px;
+      color: var(--muted);
+      padding: 0 2px;
+    }
+
+    select, input[type="text"], input[type="number"], textarea {
+      width: 100%;
+      background: var(--bg);
+      border: 1px solid var(--line);
+      border-radius: 7px;
+      padding: 7px 10px;
+      font-size: 12.5px;
+      outline: none;
+      transition: border-color 0.15s;
+    }
+    select:focus, input:focus, textarea:focus { border-color: #52525b; }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      border-radius: 7px;
+      padding: 8px 13px;
+      font-size: 12.8px;
+      font-weight: 560;
+      border: 1px solid var(--line);
+      background: transparent;
+      color: var(--text);
+      cursor: pointer;
+      transition: background 0.14s, border-color 0.14s, opacity 0.14s;
+      white-space: nowrap;
+      text-decoration: none;
+    }
+    .btn:hover:not(:disabled) { background: var(--hover); border-color: #3f3f46; }
+    .btn:disabled { opacity: 0.4; cursor: not-allowed; }
+
+    .btn-primary {
+      background: var(--primary-bg);
+      color: var(--primary-fg);
+      border-color: var(--primary-bg);
+    }
+    .btn-primary:hover:not(:disabled) { background: #e4e4e7; border-color: #e4e4e7; }
+
+    .btn-danger {
+      background: var(--danger-soft);
+      color: var(--danger);
+      border-color: rgba(248, 113, 113, 0.35);
+    }
+    .btn-danger:hover:not(:disabled) { background: rgba(248, 113, 113, 0.2); }
+
+    .btn-ghost {
+      border-color: transparent;
+      color: var(--muted);
+      padding: 6px 9px;
+    }
+    .btn-ghost:hover:not(:disabled) { background: var(--hover); color: var(--text); border-color: transparent; }
+
+    .btn-sm { padding: 5px 10px; font-size: 12px; }
+
+    .side-footer {
+      margin-top: auto;
+      padding-top: 14px;
+      border-top: 1px solid var(--line-soft);
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    details.quiet summary {
+      list-style: none;
+      cursor: pointer;
+      font-size: 12px;
+      color: var(--subtle);
+      padding: 4px 6px;
+    }
+    details.quiet summary:hover { color: var(--muted); }
+    details.quiet summary::-webkit-details-marker { display: none; }
+
+    .count-muted { font-size: 11.5px; color: var(--subtle); }
+
+    /* Main Workspace */
+    main.workspace {
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+      padding-bottom: 96px;
+    }
+
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      background: rgba(15, 15, 17, 0.88);
+      backdrop-filter: blur(12px);
+      border-bottom: 1px solid var(--line);
+      padding: 13px 28px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+    }
+
+    .topbar-left {
+      display: flex;
+      align-items: center;
+      gap: 18px;
+      flex-wrap: wrap;
+      min-width: 0;
+    }
+
+    .topbar-summary {
+      font-size: 13px;
+      color: var(--muted);
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .topbar-summary strong { color: var(--text); font-weight: 600; }
+
+    .filter-row {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+    }
+    .filter-link {
+      background: transparent;
+      border: none;
+      border-bottom: 1.5px solid transparent;
+      padding: 3px 0;
+      color: var(--subtle);
+      font-size: 12.5px;
+      font-weight: 540;
+      cursor: pointer;
+    }
+    .filter-link:hover { color: var(--muted); }
+    .filter-link.active { color: var(--text); border-bottom-color: var(--text); }
+
+    .topbar-right {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+
+    .thresh-control {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .thresh-control input[type="range"] {
+      width: 108px;
+      accent-color: var(--text);
+      cursor: pointer;
+    }
+    .thresh-val {
+      width: 34px;
+      text-align: right;
+      color: var(--text);
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* Progress strip */
+    .progress-strip {
+      display: none;
+      padding: 12px 28px;
+      border-bottom: 1px solid var(--line);
+      background: var(--surface);
+      gap: 10px;
+      flex-direction: column;
+    }
+    .progress-strip.show { display: flex; }
+    .progress-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 12.5px;
+      color: var(--muted);
+    }
+    .progress-bar {
+      height: 2px;
+      width: 100%;
+      background: var(--line);
+      overflow: hidden;
+      border-radius: 2px;
+    }
+    .progress-fill {
+      height: 100%;
+      width: 0%;
+      background: var(--text);
+      transition: width 0.2s ease;
+    }
+    .log-output {
+      background: var(--bg);
+      border: 1px solid var(--line);
+      border-radius: 7px;
+      padding: 8px 10px;
+      max-height: 140px;
+      overflow-y: auto;
+      font-size: 11.5px;
+      color: var(--muted);
+      white-space: pre-wrap;
+    }
+
+    /* Content Area */
+    .content {
+      padding: 8px 28px 32px;
+      max-width: 1280px;
+      width: 100%;
+      margin: 0 auto;
+    }
+
+    .empty {
+      padding: 110px 24px;
+      text-align: center;
+      max-width: 440px;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 12px;
+    }
+    .empty h2 {
+      margin: 0;
+      font-size: 18px;
+      font-weight: 600;
+      letter-spacing: -0.02em;
+    }
+    .empty p {
+      margin: 0;
+      color: var(--muted);
+      font-size: 13px;
+    }
+    .empty-actions {
+      display: flex;
+      gap: 8px;
+      margin-top: 8px;
+      flex-wrap: wrap;
+      justify-content: center;
+    }
+
+    /* Group rows separated cleanly by whitespace + hairline */
+    .group {
+      padding: 26px 0;
+      border-bottom: 1px solid var(--line-soft);
+    }
+    .group:last-child { border-bottom: none; }
+
+    .group-head {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 14px;
+      flex-wrap: wrap;
+    }
+    .group-meta {
+      display: flex;
+      align-items: baseline;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .group-title { font-size: 13.5px; font-weight: 600; letter-spacing: -0.01em; }
+    .group-sub { font-size: 12px; color: var(--subtle); }
+    .tag-exact { color: var(--keep); font-size: 12px; font-weight: 550; }
+    .tag-near { color: var(--warn); font-size: 12px; font-weight: 550; }
+
+    .group-actions {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+    }
+
+    .photo-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(228px, 1fr));
+      gap: 18px;
+    }
+
+    .photo-item {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      min-width: 0;
+    }
+
+    .photo-frame {
+      position: relative;
+      aspect-ratio: 4 / 3;
+      background: var(--surface);
+      border-radius: 9px;
+      overflow: hidden;
+      cursor: pointer;
+      display: grid;
+      place-items: center;
+      border: 1px solid transparent;
+      transition: border-color 0.14s, opacity 0.14s;
+    }
+    .photo-frame:hover { border-color: #3f3f46; }
+    .photo-item.marked .photo-frame { opacity: 0.45; }
+    .photo-item.marked .photo-frame::after {
+      content: "";
+      position: absolute;
+      inset: 0;
+      border: 1.5px solid var(--danger);
+      border-radius: 9px;
+      pointer-events: none;
+    }
+
+    .photo-frame img {
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+      display: block;
+    }
+
+    .photo-check {
+      position: absolute;
+      top: 8px;
+      right: 8px;
+      width: 22px;
+      height: 22px;
+      border-radius: 50%;
+      background: rgba(15, 15, 17, 0.72);
+      border: 1.5px solid rgba(244, 244, 245, 0.45);
+      display: grid;
+      place-items: center;
+      cursor: pointer;
+      color: transparent;
+      font-size: 12px;
+      transition: background 0.12s, border-color 0.12s;
+    }
+    .photo-item.marked .photo-check {
+      background: var(--danger);
+      border-color: var(--danger);
+      color: #0f0f11;
+      font-weight: 800;
+    }
+
+    .photo-flag {
+      position: absolute;
+      bottom: 8px;
+      left: 8px;
+      font-size: 10.5px;
+      font-weight: 600;
+      padding: 2px 7px;
+      border-radius: 5px;
+      background: rgba(15, 15, 17, 0.78);
+      color: var(--text);
+      backdrop-filter: blur(4px);
+    }
+    .photo-flag.keep { color: var(--keep); }
+
+    .photo-caption {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      padding: 0 2px;
+    }
+    .photo-name {
+      font-size: 12.5px;
+      font-weight: 500;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .photo-info {
+      font-size: 11.5px;
+      color: var(--subtle);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    /* Floating Action Pill */
+    .floating-bar {
+      position: fixed;
+      bottom: 22px;
+      left: 50%;
+      transform: translateX(-50%);
+      z-index: 30;
+      display: none;
+      align-items: center;
+      gap: 14px;
+      background: #1c1c21;
+      border: 1px solid #32323a;
+      border-radius: 999px;
+      padding: 8px 10px 8px 18px;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+      max-width: calc(100vw - 32px);
+      flex-wrap: wrap;
+    }
+    .floating-bar.show { display: flex; }
+    .floating-meta {
+      font-size: 12.5px;
+      color: var(--muted);
+      white-space: nowrap;
+    }
+    .floating-meta strong { color: var(--text); font-weight: 600; }
+
+    /* Quarantine Ledger */
+    .ledger-header {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 20px 0 14px;
+      border-bottom: 1px solid var(--line);
+      flex-wrap: wrap;
+    }
+    .ledger-row {
+      padding: 18px 0;
+      border-bottom: 1px solid var(--line-soft);
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .ledger-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .ledger-files {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      margin-top: 8px;
+      max-height: 220px;
+      overflow-y: auto;
+      font-size: 11.8px;
+      color: var(--muted);
+    }
+
+    /* Modals */
+    .backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(0, 0, 0, 0.72);
+      backdrop-filter: blur(4px);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+      z-index: 100;
+    }
+    .backdrop.open { display: flex; }
+
+    .dialog {
+      background: var(--sidebar);
+      border: 1px solid var(--line);
+      border-radius: 12px;
+      padding: 20px;
+      max-width: 94vw;
+      max-height: 92vh;
+      overflow: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.6);
+    }
+    .dialog-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .dialog-head h3 { margin: 0; font-size: 15px; font-weight: 600; }
+
+    .browser-list {
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      background: var(--bg);
+      min-height: 240px;
+      max-height: 360px;
+      overflow-y: auto;
+    }
+    .browser-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 9px 12px;
+      border-bottom: 1px solid var(--line-soft);
+      cursor: pointer;
+      font-size: 13px;
+    }
+    .browser-row:last-child { border-bottom: none; }
+    .browser-row:hover { background: var(--hover); }
+
+    .compare-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 16px;
+    }
+    @media (max-width: 760px) { .compare-grid { grid-template-columns: 1fr; } }
+    .compare-col {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .compare-stage {
+      height: 400px;
+      background: var(--bg);
+      border-radius: 8px;
+      display: grid;
+      place-items: center;
+      overflow: hidden;
+    }
+    .compare-stage img {
+      max-width: 100%;
+      max-height: 100%;
+      object-fit: contain;
+    }
+
+    .lightbox-img {
+      max-width: 84vw;
+      max-height: 72vh;
+      object-fit: contain;
+      border-radius: 8px;
+      background: var(--bg);
+      align-self: center;
+    }
+
+    .dep-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 8px 0;
+      border-bottom: 1px solid var(--line-soft);
+      font-size: 13px;
+    }
+    .dep-row:last-child { border-bottom: none; }
+
+    .preview-rows {
+      max-height: 300px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .preview-row {
+      padding: 8px 10px;
+      background: var(--bg);
+      border: 1px solid var(--line-soft);
+      border-radius: 6px;
+      word-break: break-all;
+      font-size: 11.8px;
+    }
+
+    .toast {
+      position: fixed;
+      top: 18px;
+      right: 22px;
+      z-index: 200;
+      background: #1f1f24;
+      border: 1px solid var(--line);
+      color: var(--text);
+      padding: 10px 14px;
+      border-radius: 8px;
+      font-size: 12.5px;
+      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
+      display: none;
+      max-width: 380px;
+    }
+    .toast.show { display: block; }
+    .toast.error { border-color: rgba(248, 113, 113, 0.5); color: #fca5a5; }
+    .toast.ok { border-color: rgba(52, 211, 153, 0.45); }
+
+    .row-gap { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <!-- ==================== SIDEBAR ==================== -->
+    <aside class="sidebar">
+      <div class="wordmark">
+        <div class="wordmark-left">
+          <span class="status-dot" id="envDot" title="Environment status"></span>
+          <span>DupFinder</span>
+        </div>
+        <span class="model-tag">DINOv2</span>
+      </div>
+
+      <div class="side-section">
+        <div class="side-label">
+          <span>Folders</span>
+          <button class="icon-btn" id="btnAddFolderBrowse" title="Add folder">+</button>
+        </div>
+        <div class="folder-items" id="folderList"></div>
+        <button class="btn btn-sm" id="btnAddFolderBtn" style="width: 100%; justify-content: flex-start; color: var(--muted);">
+          + Add folder
+        </button>
+        <details class="quiet">
+          <summary>Options &amp; exclusions</summary>
+          <div style="display: flex; flex-direction: column; gap: 8px; padding: 6px 4px 0;">
+            <textarea id="excludeInput" class="mono" rows="2" placeholder="Exclude paths (one per line)"></textarea>
+            <label style="display: flex; align-items: center; gap: 7px; font-size: 12px; color: var(--muted); cursor: pointer;">
+              <input type="checkbox" id="recursiveCheck" checked /> Include subfolders
+            </label>
+          </div>
+        </details>
+      </div>
+
+      <div class="side-section">
+        <div class="side-label"><span>Model</span></div>
+        <div class="side-field">
+          <select id="modelSelect" aria-label="DINOv2 variant">
+            <option value="dinov2_vits14">ViT-Small/14 · Fast</option>
+            <option value="dinov2_vitb14">ViT-Base/14 · Accurate</option>
+          </select>
+        </div>
+        <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 6px;">
+          <select id="imageSizeSelect" aria-label="Input resolution">
+            <option value="224">224 px</option>
+            <option value="336">336 px</option>
+            <option value="518">518 px</option>
+          </select>
+          <input id="batchSizeInput" type="number" min="1" max="256" value="32" title="Batch size" aria-label="Batch size" />
+        </div>
+        <button class="btn btn-primary" id="btnScan" style="width: 100%; margin-top: 4px;">
+          Scan Folders
+        </button>
+        <button class="btn btn-ghost btn-sm" id="btnOpenExisting" style="justify-content: flex-start;">
+          Open existing index or report…
+        </button>
+      </div>
+
+      <div class="side-footer">
+        <button class="side-link active" id="navDuplicates">
+          <span>Duplicates</span>
+          <span class="count-muted" id="sideGroupsCount">0</span>
+        </button>
+        <button class="side-link" id="navQuarantine">
+          <span>Quarantine</span>
+          <span class="count-muted" id="sideBatchesCount">0</span>
+        </button>
+        <button class="side-link" id="navSystem">
+          <span>System &amp; API Docs</span>
+          <span class="count-muted" id="sideHwLabel">…</span>
+        </button>
+      </div>
+    </aside>
+
+    <!-- ==================== WORKSPACE ==================== -->
+    <main class="workspace">
+      <div class="topbar" id="topbar">
+        <div class="topbar-left">
+          <div class="topbar-summary" id="topbarSummary">
+            <span>Ready to scan</span>
+          </div>
+          <div class="filter-row" id="filterRow" style="display: none;">
+            <button class="filter-link active" data-filter="all">All</button>
+            <button class="filter-link" data-filter="exact">Exact</button>
+            <button class="filter-link" data-filter="near_duplicate">Similar</button>
+          </div>
+        </div>
+
+        <div class="topbar-right" id="topbarRight" style="display: none;">
+          <label class="thresh-control" title="Cosine similarity threshold">
+            <span>Threshold</span>
+            <input id="thresholdRange" type="range" min="0.50" max="1.00" step="0.01" value="0.90" />
+            <span class="thresh-val" id="thresholdVal">0.90</span>
+          </label>
+          <select id="sortSelect" style="width: auto; padding: 5px 8px; font-size: 12px;" aria-label="Sort">
+            <option value="reclaim">Most space</option>
+            <option value="count">Largest group</option>
+            <option value="similarity">Highest similarity</option>
+          </select>
+          <button class="btn btn-ghost btn-sm" id="btnExportJson">JSON</button>
+          <button class="btn btn-ghost btn-sm" id="btnExportCsv">CSV</button>
+        </div>
+      </div>
+
+      <div class="progress-strip" id="progressStrip">
+        <div class="progress-head">
+          <span id="progressText">Working…</span>
+          <button class="btn btn-ghost btn-sm" id="btnToggleLog">Log</button>
+        </div>
+        <div class="progress-bar"><div class="progress-fill" id="progressFill"></div></div>
+        <div class="log-output mono" id="progressLog" style="display: none;"></div>
+      </div>
+
+      <div class="content" id="duplicatesView"></div>
+      <div class="content" id="quarantineView" style="display: none;"></div>
+    </main>
+  </div>
+
+  <!-- Floating Selection Action Pill -->
+  <div class="floating-bar" id="floatingBar">
+    <span class="floating-meta" id="floatingMeta">0 selected</span>
+    <button class="btn btn-ghost btn-sm" id="btnSelectBest">Reset</button>
+    <button class="btn btn-ghost btn-sm" id="btnClearSel">Clear</button>
+    <button class="btn btn-sm" id="btnPickReview" title="Change quarantine folder">Dest…</button>
+    <button class="btn btn-sm" id="btnPreviewMove">Preview</button>
+    <button class="btn btn-danger btn-sm" id="btnMoveSelected">Move to Quarantine</button>
+  </div>
+
+  <!-- Modal: File / Folder Browser -->
+  <div class="backdrop" id="browserModal" role="dialog" aria-modal="true">
+    <div class="dialog" style="width: 580px;">
+      <div class="dialog-head">
+        <h3 id="browserTitle">Select folder</h3>
+        <button class="icon-btn" data-close="browserModal">✕</button>
+      </div>
+      <div class="row-gap">
+        <button class="btn btn-sm" id="browserHome">Home</button>
+        <button class="btn btn-sm" id="browserUp">↑</button>
+        <input id="browserPath" class="mono" type="text" style="flex: 1; min-width: 160px;" />
+        <button class="btn btn-sm" id="browserGo">Go</button>
+      </div>
+      <div style="display: flex; justify-content: space-between; align-items: center; font-size: 12px; color: var(--subtle);">
+        <span id="browserMeta"></span>
+        <label style="display: flex; align-items: center; gap: 6px; cursor: pointer;">
+          <input type="checkbox" id="browserHidden" /> Hidden
+        </label>
+      </div>
+      <div class="browser-list" id="browserList"></div>
+      <div style="display: flex; justify-content: flex-end; gap: 8px;">
+        <button class="btn btn-sm" data-close="browserModal">Cancel</button>
+        <button class="btn btn-primary btn-sm" id="browserChoose">Select Folder</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Open existing index or report -->
+  <div class="backdrop" id="existingModal" role="dialog" aria-modal="true">
+    <div class="dialog" style="width: 500px;">
+      <div class="dialog-head">
+        <h3>Open existing index or report</h3>
+        <button class="icon-btn" data-close="existingModal">✕</button>
+      </div>
+      <div class="side-field">
+        <label>FAISS index directory</label>
+        <div class="row-gap">
+          <input id="existingIndexInput" class="mono" type="text" style="flex: 1;" />
+          <button class="btn btn-sm" id="btnBrowseExistingIndex">Browse</button>
+          <button class="btn btn-primary btn-sm" id="btnLoadExistingIndex">Open</button>
+        </div>
+      </div>
+      <div class="side-field">
+        <label>Or exported report.json</label>
+        <div class="row-gap">
+          <input id="existingReportInput" class="mono" type="text" style="flex: 1;" placeholder="/path/to/report.json" />
+          <button class="btn btn-sm" id="btnBrowseExistingReport">Browse</button>
+          <button class="btn btn-sm" id="btnLoadExistingReport">Load</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Side-by-side compare -->
+  <div class="backdrop" id="compareModal" role="dialog" aria-modal="true">
+    <div class="dialog" style="width: 1060px;">
+      <div class="dialog-head">
+        <h3 id="compareTitle">Compare</h3>
+        <button class="icon-btn" data-close="compareModal">✕</button>
+      </div>
+      <div class="compare-grid">
+        <div class="compare-col" id="compareLeft"></div>
+        <div class="compare-col" id="compareRight"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Lightbox -->
+  <div class="backdrop" id="lightboxModal" role="dialog" aria-modal="true">
+    <div class="dialog">
+      <div class="dialog-head">
+        <h3 id="lightboxTitle" style="word-break: break-all;">Preview</h3>
+        <button class="icon-btn" data-close="lightboxModal">✕</button>
+      </div>
+      <img class="lightbox-img" id="lightboxImg" alt="Full resolution preview" />
+      <div class="mono" style="color: var(--muted); word-break: break-all;" id="lightboxMeta"></div>
+    </div>
+  </div>
+
+  <!-- Modal: Dry-run preview / confirm -->
+  <div class="backdrop" id="previewModal" role="dialog" aria-modal="true">
+    <div class="dialog" style="width: 660px;">
+      <div class="dialog-head">
+        <h3 id="previewTitle">Preview</h3>
+        <button class="icon-btn" data-close="previewModal">✕</button>
+      </div>
+      <div style="color: var(--muted); font-size: 13px;" id="previewSummary"></div>
+      <div class="preview-rows" id="previewRows"></div>
+      <div style="display: flex; justify-content: flex-end; gap: 8px;">
+        <button class="btn btn-sm" data-close="previewModal">Cancel</button>
+        <button class="btn btn-danger btn-sm" id="previewConfirm">Confirm</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: System & API docs -->
+  <div class="backdrop" id="systemModal" role="dialog" aria-modal="true">
+    <div class="dialog" style="width: 460px;">
+      <div class="dialog-head">
+        <h3>System</h3>
+        <button class="icon-btn" data-close="systemModal">✕</button>
+      </div>
+      <div id="systemSummary" style="font-size: 12.5px; color: var(--muted);"></div>
+      <div id="depsList"></div>
+      <div id="installWrap" style="display: none;">
+        <div class="mono" id="installCmd" style="padding: 9px 10px; background: var(--bg); border: 1px solid var(--line); border-radius: 7px; font-size: 11px; overflow-x: auto;"></div>
+      </div>
+      <div style="display: flex; justify-content: space-between; align-items: center;">
+        <a class="btn btn-sm" href="/docs" target="_blank" rel="noopener">OpenAPI Docs (/docs)</a>
+        <button class="btn btn-sm" id="btnRefreshSys">Refresh</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast" id="toast"></div>
+
+  <script>
+    const CSRF_TOKEN = "__DUPFINDER_TOKEN__";
+
+    const state = {
+      view: "duplicates",
+      folders: [],
+      indexDir: "artifacts/faiss_index",
+      reviewDir: "artifacts/review_duplicates",
+      report: null,
+      filter: "all",
+      sort: "reclaim",
+      selected: new Set(),
+      batches: [],
+      canIndex: false,
+      jobTimer: null,
+      browser: { mode: "dir", extensions: [], current: "", parent: null, home: "", onSelect: null },
+      compare: { groupId: null, leftId: null, rightId: null },
+      pendingConfirm: null,
+    };
+
+    const el = (id) => document.getElementById(id);
+
+    function h(tag, attrs = {}, children = []) {
+      const node = document.createElement(tag);
+      for (const [k, v] of Object.entries(attrs)) {
+        if (k === "class") node.className = v;
+        else if (k === "text") node.textContent = v;
+        else if (k.startsWith("on") && typeof v === "function") node.addEventListener(k.slice(2), v);
+        else if (v !== undefined && v !== null) node.setAttribute(k, String(v));
+      }
+      for (const c of children) if (c) node.appendChild(c);
+      return node;
+    }
+
+    function fmtBytes(bytes) {
+      let v = Math.max(0, Number(bytes) || 0);
+      const u = ["B", "KB", "MB", "GB", "TB"];
+      for (let i = 0; i < u.length; i++) {
+        if (v < 1024 || i === u.length - 1) return i === 0 ? `${Math.round(v)} B` : `${v.toFixed(1)} ${u[i]}`;
+        v /= 1024;
+      }
+      return `${v.toFixed(1)} TB`;
+    }
+
+    let toastTimer = null;
+    function toast(msg, kind = "info") {
+      const node = el("toast");
+      node.textContent = msg;
+      node.className = `toast show ${kind}`;
+      if (toastTimer) clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => { node.className = "toast"; }, 3800);
+    }
+
+    async function api(url, opts = {}) {
+      const headers = Object.assign({}, opts.headers || {});
+      if (opts.method && opts.method !== "GET") {
+        headers["X-DupFinder-Token"] = CSRF_TOKEN;
+        headers["Content-Type"] = "application/json";
+      }
+      const res = await fetch(url, Object.assign({}, opts, { headers }));
+      const data = await res.json().catch(() => ({ error: "Invalid server response" }));
+      if (!res.ok) throw new Error(data.error || data.detail || `HTTP ${res.status}`);
+      return data;
+    }
+
+    function setView(view) {
+      state.view = view;
+      el("navDuplicates").classList.toggle("active", view === "duplicates");
+      el("navQuarantine").classList.toggle("active", view === "quarantine");
+      el("duplicatesView").style.display = view === "duplicates" ? "block" : "none";
+      el("quarantineView").style.display = view === "quarantine" ? "block" : "none";
+      el("filterRow").style.display = view === "duplicates" && state.report ? "flex" : "none";
+      el("topbarRight").style.display = view === "duplicates" && state.report ? "flex" : "none";
+      updateFloatingBar();
+      if (view === "quarantine") {
+        refreshBatches();
+      } else {
+        renderDuplicates();
+      }
+    }
+
+    function renderFolders() {
+      const list = el("folderList");
+      list.replaceChildren();
+      if (!state.folders.length) {
+        list.appendChild(h("div", { style: "padding: 4px 8px; font-size: 12px; color: var(--subtle);", text: "No folders selected" }));
+        return;
+      }
+      for (const f of state.folders) {
+        list.appendChild(h("div", { class: "folder-row" }, [
+          h("span", { text: f, title: f }),
+          h("button", {
+            class: "icon-btn",
+            text: "×",
+            title: "Remove folder",
+            onclick: () => { state.folders = state.folders.filter((x) => x !== f); renderFolders(); },
+          }),
+        ]));
+      }
+    }
+
+    function addFolder(path) {
+      const cleaned = (path || "").trim();
+      if (!cleaned || state.folders.includes(cleaned)) return;
+      state.folders.push(cleaned);
+      renderFolders();
+    }
+
+    function selectRecommended() {
+      state.selected.clear();
+      for (const g of state.report?.groups || []) {
+        for (const i of g.items || []) {
+          if (!i.is_recommended_keep) state.selected.add(i.id);
+        }
+      }
+    }
+
+    function selectedStats() {
+      let count = 0, bytes = 0;
+      for (const g of state.report?.groups || []) {
+        for (const i of g.items || []) {
+          if (state.selected.has(i.id)) { count += 1; bytes += Number(i.size || 0); }
+        }
+      }
+      return { count, bytes };
+    }
+
+    function updateCounts() {
+      el("sideGroupsCount").textContent = state.report ? String((state.report.summary || {}).total_groups || 0) : "0";
+      const active = state.batches.filter((b) => (b.unrestored_count || 0) > 0).length;
+      el("sideBatchesCount").textContent = String(active);
+    }
+
+    function updateFloatingBar() {
+      const bar = el("floatingBar");
+      if (state.view !== "duplicates" || !state.report) { bar.classList.remove("show"); return; }
+      const { count, bytes } = selectedStats();
+      if (count === 0) { bar.classList.remove("show"); return; }
+      bar.classList.add("show");
+      el("floatingMeta").replaceChildren(
+        h("strong", { text: `${count} selected` }),
+        document.createTextNode(` · ${fmtBytes(bytes)}`),
+      );
+    }
+
+    function renderTopbarSummary() {
+      const box = el("topbarSummary");
+      box.replaceChildren();
+      if (state.view === "quarantine") {
+        const active = state.batches.filter((b) => (b.unrestored_count || 0) > 0).length;
+        box.appendChild(h("strong", { text: "Quarantine" }));
+        box.appendChild(document.createTextNode(` · ${active} active batch${active === 1 ? "" : "es"}`));
+        return;
+      }
+      if (!state.report) {
+        box.appendChild(document.createTextNode("Ready to scan"));
+        return;
+      }
+      const s = state.report.summary || {};
+      box.appendChild(h("strong", { text: `${s.total_groups || 0} group${(s.total_groups || 0) === 1 ? "" : "s"}` }));
+      box.appendChild(document.createTextNode(` · ${s.redundant_files || 0} duplicates · ${s.reclaimable_human || "0 B"} reclaimable`));
+    }
+
+    function renderDuplicates() {
+      renderTopbarSummary();
+      el("filterRow").style.display = state.report ? "flex" : "none";
+      el("topbarRight").style.display = state.report ? "flex" : "none";
+      updateCounts();
+      updateFloatingBar();
+
+      const root = el("duplicatesView");
+      root.replaceChildren();
+
+      if (!state.report) {
+        root.appendChild(h("div", { class: "empty" }, [
+          h("h2", { text: "Find duplicate photos" }),
+          h("p", { text: "Add folders in the sidebar to encode with pretrained DINOv2 and group exact or visually similar images." }),
+          h("div", { class: "empty-actions" }, [
+            h("button", { class: "btn btn-primary", text: "+ Add folder", onclick: () => openBrowser({ title: "Add folder to scan", onSelect: addFolder }) }),
+            h("button", { class: "btn", text: "Open existing index", onclick: () => el("existingModal").classList.add("open") }),
+          ]),
+        ]));
+        return;
+      }
+
+      let groups = (state.report.groups || []).slice();
+      if (state.filter === "exact") groups = groups.filter((g) => g.match_type === "exact");
+      else if (state.filter === "near_duplicate") groups = groups.filter((g) => g.match_type !== "exact");
+      if (state.sort === "reclaim") groups.sort((a, b) => (b.reclaimable_bytes || 0) - (a.reclaimable_bytes || 0));
+      else if (state.sort === "count") groups.sort((a, b) => (b.count || 0) - (a.count || 0));
+      else groups.sort((a, b) => (b.mean_similarity || 0) - (a.mean_similarity || 0));
+
+      if (!groups.length) {
+        root.appendChild(h("div", { class: "empty" }, [
+          h("h2", { text: "No duplicates found" }),
+          h("p", { text: `Try lowering the similarity threshold below ${Number(el("thresholdRange").value).toFixed(2)}.` }),
+        ]));
+        return;
+      }
+
+      for (const grp of groups) {
+        const isExact = grp.match_type === "exact";
+        const section = h("section", { class: "group" }, [
+          h("div", { class: "group-head" }, [
+            h("div", { class: "group-meta" }, [
+              h("span", { class: "group-title", text: grp.group_id.replace("grp_", "Group ") }),
+              h("span", { class: isExact ? "tag-exact" : "tag-near", text: isExact ? "Exact" : `${Math.round((grp.min_similarity || 0) * 100)}% similar` }),
+              h("span", { class: "group-sub", text: `${grp.count} photos · ${grp.reclaimable_human} reclaimable` }),
+            ]),
+            h("div", { class: "group-actions" }, [
+              h("button", { class: "btn btn-ghost btn-sm", text: "Compare", onclick: () => openCompare(grp) }),
+              h("button", {
+                class: "btn btn-ghost btn-sm",
+                text: "Keep best",
+                onclick: () => {
+                  for (const i of grp.items) {
+                    if (i.is_recommended_keep) state.selected.delete(i.id);
+                    else state.selected.add(i.id);
+                  }
+                  renderDuplicates();
+                },
+              }),
+            ]),
+          ]),
+        ]);
+
+        const grid = h("div", { class: "photo-grid" });
+        for (const item of grp.items) {
+          const marked = state.selected.has(item.id);
+          const toggle = (e) => {
+            e.stopPropagation();
+            if (state.selected.has(item.id)) state.selected.delete(item.id);
+            else state.selected.add(item.id);
+            renderDuplicates();
+          };
+
+          const flagText = item.is_recommended_keep
+            ? "Keep"
+            : `${Math.round((item.similarity_to_keep || 0) * 100)}%`;
+
+          grid.appendChild(h("article", { class: `photo-item ${marked ? "marked" : ""}` }, [
+            h("div", { class: "photo-frame", onclick: () => openLightbox(item) }, [
+              h("img", { src: `/api/image?id=${encodeURIComponent(item.id)}&thumb=1`, alt: item.name, loading: "lazy" }),
+              h("button", { class: "photo-check", text: "✓", title: marked ? "Keep this copy" : "Mark for quarantine", onclick: toggle }),
+              h("span", { class: `photo-flag ${item.is_recommended_keep ? "keep" : ""}`, text: flagText }),
+            ]),
+            h("div", { class: "photo-caption" }, [
+              h("div", { class: "photo-name", text: item.name, title: item.path }),
+              h("div", { class: "photo-info", text: `${item.width || 0}×${item.height || 0} · ${item.size_human || ""}` }),
+            ]),
+          ]));
+        }
+        section.appendChild(grid);
+        root.appendChild(section);
+      }
+    }
+
+    function renderQuarantine() {
+      renderTopbarSummary();
+      updateCounts();
+      const root = el("quarantineView");
+      root.replaceChildren();
+
+      root.appendChild(h("div", { class: "ledger-header" }, [
+        h("input", {
+          id: "qDirInput",
+          class: "mono",
+          type: "text",
+          value: state.reviewDir,
+          style: "flex: 1; min-width: 220px;",
+          onchange: (e) => { state.reviewDir = e.target.value.trim(); },
+        }),
+        h("button", { class: "btn btn-sm", text: "Browse", onclick: () => openBrowser({ title: "Select quarantine folder", startPath: state.reviewDir, onSelect: (p) => { state.reviewDir = p; refreshBatches(); } }) }),
+        h("button", { class: "btn btn-sm", text: "Refresh", onclick: refreshBatches }),
+      ]));
+
+      if (!state.batches.length) {
+        root.appendChild(h("div", { class: "empty", style: "padding-top: 72px;" }, [
+          h("h2", { text: "Quarantine is empty" }),
+          h("p", { text: "Moved duplicates are stored here with manifest.json so you can restore them anytime." }),
+        ]));
+        return;
+      }
+
+      for (const batch of state.batches) {
+        const actions = [];
+        if (batch.unrestored_count > 0) {
+          actions.push(
+            h("button", { class: "btn btn-ghost btn-sm", text: "Preview", onclick: () => runRestore(batch.batch_id, true) }),
+            h("button", { class: "btn btn-sm", text: "Restore", onclick: () => runRestore(batch.batch_id, false) }),
+          );
+        }
+        const statusColor = batch.status === "restored" ? "var(--subtle)" : batch.status === "partial" ? "var(--warn)" : "var(--keep)";
+        const filesList = h("div", { class: "ledger-files" });
+        for (const e of batch.entries || []) {
+          filesList.appendChild(h("div", { class: "mono", text: `${e.restored ? "↩ " : ""}${e.original_path}` }));
+        }
+        const details = h("details", { class: "quiet" }, [
+          h("summary", { text: `${batch.entries.length} file${batch.entries.length === 1 ? "" : "s"}` }),
+          filesList,
+        ]);
+
+        root.appendChild(h("div", { class: "ledger-row" }, [
+          h("div", { class: "ledger-top" }, [
+            h("div", { style: "display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap;" }, [
+              h("span", { class: "mono", style: "font-weight: 600;", text: batch.batch_id }),
+              h("span", { style: `font-size: 12px; color: ${statusColor};`, text: batch.status }),
+              h("span", { style: "font-size: 12px; color: var(--subtle);", text: `${batch.total_bytes_human || ""} · ${batch.created_at || ""}` }),
+            ]),
+            h("div", { class: "row-gap" }, actions),
+          ]),
+          details,
+        ]));
+      }
+    }
+
+    // Data Actions
+    function applyStatus(data) {
+      const defs = data.defaults || {};
+      if (defs.index_dir) { state.indexDir = defs.index_dir; el("existingIndexInput").value = defs.index_dir; }
+      if (defs.review_dir) state.reviewDir = defs.review_dir;
+
+      const installed = data.installed || {};
+      const allOk = Object.values(installed).every(Boolean);
+      state.canIndex = Boolean((data.capabilities || {}).can_index);
+      el("envDot").className = `status-dot ${allOk ? "ready" : "warn"}`;
+      el("sideHwLabel").textContent = data.cuda_available ? "CUDA" : "CPU";
+
+      el("systemSummary").textContent = data.cuda_available
+        ? `GPU: ${data.cuda_device_name || "CUDA"} · ${data.cpu_count} CPUs · Python ${data.required_python}`
+        : `CPU-only · ${data.cpu_count} cores · Python ${data.required_python}`;
+
+      const depsList = el("depsList");
+      depsList.replaceChildren();
+      const labels = {
+        fastapi: "FastAPI", uvicorn: "Uvicorn", pydantic: "Pydantic",
+        pillow: "Pillow", numpy: "NumPy", torch: "PyTorch", torchvision: "torchvision", faiss: "FAISS",
+      };
+      for (const [k, label] of Object.entries(labels)) {
+        const ok = Boolean(installed[k]);
+        depsList.appendChild(h("div", { class: "dep-row" }, [
+          h("span", { text: label }),
+          h("span", { style: `font-size: 12px; color: ${ok ? "var(--keep)" : "var(--warn)"};`, text: ok ? "Installed" : "Missing" }),
+        ]));
+      }
+      el("installWrap").style.display = allOk ? "none" : "block";
+      el("installCmd").textContent = data.install_command || "";
+
+      state.batches = Array.isArray(data.batches) ? data.batches : [];
+      if (data.report) { state.report = data.report; selectRecommended(); }
+      renderDuplicates();
+
+      for (const job of data.jobs || []) {
+        if (job.status === "running") pollJob(job.id);
+      }
+    }
+
+    async function queryDuplicates(indexDir = state.indexDir) {
+      const thresh = Number(el("thresholdRange").value);
+      const res = await api("/api/find-duplicates", {
+        method: "POST",
+        body: JSON.stringify({ index_dir: indexDir, threshold: thresh, top_k: 50 }),
+      });
+      state.indexDir = indexDir;
+      state.report = res.report;
+      selectRecommended();
+      setView("duplicates");
+      toast(`${res.report.summary.total_groups} duplicate group(s) found`, "ok");
+    }
+
+    function pollJob(jobId) {
+      if (state.jobTimer) clearTimeout(state.jobTimer);
+      const strip = el("progressStrip");
+      strip.classList.add("show");
+
+      const tick = async () => {
+        try {
+          const job = await api(`/api/jobs/${encodeURIComponent(jobId)}`);
+          el("progressText").textContent = job.progress_text || job.title;
+          el("progressFill").style.width = `${Math.round((job.progress || 0) * 100)}%`;
+          el("progressLog").textContent = (job.logs || []).join("\n");
+
+          if (job.status === "running") {
+            state.jobTimer = setTimeout(tick, 800);
+          } else {
+            state.jobTimer = null;
+            el("btnScan").disabled = false;
+            if (job.status === "completed" && job.result?.index_dir) {
+              el("progressText").textContent = "Index built — querying duplicates…";
+              try {
+                await queryDuplicates(job.result.index_dir);
+              } catch (err) {
+                toast(err.message, "error");
+              }
+              strip.classList.remove("show");
+            } else if (job.status === "failed") {
+              toast(job.error || "Indexing failed", "error");
+            }
+          }
+        } catch {
+          state.jobTimer = null;
+          el("btnScan").disabled = false;
+        }
+      };
+      tick();
+    }
+
+    async function startScan() {
+      if (!state.folders.length) {
+        openBrowser({ title: "Add folder to scan", onSelect: addFolder });
+        return;
+      }
+      if (!state.canIndex) {
+        el("systemModal").classList.add("open");
+        toast("Install PyTorch, torchvision, FAISS, and NumPy to scan.", "error");
+        return;
+      }
+      el("btnScan").disabled = true;
+      try {
+        const res = await api("/api/index", {
+          method: "POST",
+          body: JSON.stringify({
+            folders: state.folders,
+            model_name: el("modelSelect").value,
+            image_size: Number(el("imageSizeSelect").value),
+            index_dir: state.indexDir,
+            batch_size: Number(el("batchSizeInput").value) || 32,
+            recursive: el("recursiveCheck").checked,
+            exclude_dirs: el("excludeInput").value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean),
+          }),
+        });
+        pollJob(res.job.id);
+      } catch (err) {
+        el("btnScan").disabled = false;
+        toast(err.message, "error");
+      }
+    }
+
+    async function refreshBatches() {
+      try {
+        const res = await api("/api/review/batches", {
+          method: "POST",
+          body: JSON.stringify({ review_dir: state.reviewDir }),
+        });
+        state.batches = res.batches || [];
+      } catch (err) {
+        toast(err.message, "error");
+      }
+      renderQuarantine();
+    }
+
+    async function runMove(dryRun) {
+      try {
+        const res = await api("/api/review/move", {
+          method: "POST",
+          body: JSON.stringify({ file_ids: Array.from(state.selected), review_dir: state.reviewDir, dry_run: dryRun }),
+        });
+        const m = res.move;
+        if (dryRun) {
+          showPreview({
+            title: "Move preview",
+            summary: `${m.moved_count} file(s) · ${m.total_bytes_human} → ${m.review_dir}`,
+            rows: m.entries.map((e) => ({ top: e.original_path, sub: `→ ${e.review_path}` })),
+            confirmText: `Move ${m.moved_count}`,
+            danger: true,
+            onConfirm: () => runMove(false),
+          });
+        } else {
+          state.reviewDir = m.review_dir;
+          state.report = res.report;
+          state.batches = res.batches || [];
+          const valid = new Set();
+          for (const g of state.report?.groups || []) for (const i of g.items || []) valid.add(i.id);
+          for (const id of Array.from(state.selected)) if (!valid.has(id)) state.selected.delete(id);
+          renderDuplicates();
+          toast(`Moved ${m.moved_count} file(s) (${m.total_bytes_human})`, "ok");
+        }
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    }
+
+    async function runRestore(batchId, dryRun) {
+      try {
+        const res = await api("/api/review/restore", {
+          method: "POST",
+          body: JSON.stringify({ review_dir: state.reviewDir, batch_id: batchId, dry_run: dryRun }),
+        });
+        const r = res.restore;
+        if (dryRun) {
+          showPreview({
+            title: "Restore preview",
+            summary: r.message || `${r.restored_count} file(s) will return to original paths (${r.errors.length} skipped).`,
+            rows: r.restored.map((e) => ({ top: e.review_path, sub: `→ ${e.original_path}` })),
+            confirmText: `Restore ${r.restored_count}`,
+            danger: false,
+            onConfirm: () => runRestore(batchId, false),
+          });
+        } else {
+          state.batches = res.batches || [];
+          renderQuarantine();
+          toast(r.message || `Restored ${r.restored_count} file(s)`, r.errors.length ? "error" : "ok");
+        }
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    }
+
+    // Modals
+    async function loadBrowser(path) {
+      try {
+        const data = await api("/api/browse", {
+          method: "POST",
+          body: JSON.stringify({
+            path: path || "",
+            mode: state.browser.mode,
+            extensions: state.browser.extensions,
+            show_hidden: el("browserHidden").checked,
+          }),
+        });
+        state.browser.current = data.current;
+        state.browser.parent = data.parent;
+        state.browser.home = data.home;
+        el("browserPath").value = data.current;
+        el("browserUp").disabled = !data.parent;
+        el("browserMeta").textContent = data.error || `${data.directories.length} folders · ${data.direct_image_count} images`;
+        el("browserChoose").style.display = state.browser.mode === "dir" ? "inline-flex" : "none";
+
+        const list = el("browserList");
+        list.replaceChildren();
+        for (const d of data.directories) {
+          list.appendChild(h("div", { class: "browser-row", onclick: () => loadBrowser(d.path) }, [
+            h("span", { text: d.name }),
+            h("span", { style: "color: var(--subtle); font-size: 11.5px;", text: "›" }),
+          ]));
+        }
+        if (state.browser.mode === "file") {
+          for (const f of data.files || []) {
+            list.appendChild(h("div", {
+              class: "browser-row",
+              onclick: () => { const cb = state.browser.onSelect; el("browserModal").classList.remove("open"); if (cb) cb(f.path); },
+            }, [
+              h("span", { class: "mono", text: f.name }),
+              h("span", { style: "color: var(--subtle); font-size: 11.5px;", text: f.size_human }),
+            ]));
+          }
+        }
+        if (!data.directories.length && !(data.files && data.files.length)) {
+          list.appendChild(h("div", { style: "padding: 24px; text-align: center; color: var(--subtle); font-size: 12.5px;", text: "Empty" }));
+        }
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    }
+
+    function openBrowser({ title, mode = "dir", extensions = [], startPath = "", onSelect }) {
+      state.browser = { mode, extensions, current: "", parent: null, home: "", onSelect };
+      el("browserTitle").textContent = title;
+      el("browserModal").classList.add("open");
+      loadBrowser(startPath);
+    }
+
+    function openLightbox(item) {
+      el("lightboxTitle").textContent = item.name;
+      el("lightboxImg").src = `/api/image?id=${encodeURIComponent(item.id)}&thumb=0`;
+      el("lightboxMeta").textContent = `${item.path}  ·  ${item.width}×${item.height}  ·  ${item.size_human}`;
+      el("lightboxModal").classList.add("open");
+    }
+
+    function renderCompareCol(box, grp, itemId, side) {
+      box.replaceChildren();
+      const item = grp.items.find((i) => i.id === itemId) || grp.items[0];
+      const sel = h("select", {
+        onchange: (e) => {
+          if (side === "left") state.compare.leftId = e.target.value;
+          else state.compare.rightId = e.target.value;
+          renderCompare();
+        },
+      });
+      for (const opt of grp.items) {
+        const o = h("option", { value: opt.id, text: `${opt.name} (${opt.width}×${opt.height}, ${opt.size_human})` });
+        if (opt.id === item.id) o.selected = true;
+        sel.appendChild(o);
+      }
+      const marked = state.selected.has(item.id);
+      box.appendChild(sel);
+      box.appendChild(h("div", { class: "compare-stage" }, [
+        h("img", { src: `/api/image?id=${encodeURIComponent(item.id)}&thumb=0`, alt: item.name }),
+      ]));
+      box.appendChild(h("div", { class: "mono", style: "color: var(--subtle); word-break: break-all; font-size: 11.2px;", text: item.path }));
+      box.appendChild(h("div", { style: "display: flex; justify-content: space-between; align-items: center;" }, [
+        h("span", { style: "font-size: 12px; color: var(--muted);", text: `${Math.round((item.similarity_to_keep || 1) * 100)}% · ${item.size_human}` }),
+        h("button", {
+          class: `btn btn-sm ${marked ? "btn-primary" : "btn-danger"}`,
+          text: marked ? "Keep" : "Mark to move",
+          onclick: () => {
+            if (marked) state.selected.delete(item.id);
+            else state.selected.add(item.id);
+            renderCompare();
+            renderDuplicates();
+          },
+        }),
+      ]));
+    }
+
+    function renderCompare() {
+      const grp = state.report?.groups?.find((g) => g.group_id === state.compare.groupId);
+      if (!grp) return;
+      el("compareTitle").textContent = grp.group_id.replace("grp_", "Group ");
+      renderCompareCol(el("compareLeft"), grp, state.compare.leftId, "left");
+      renderCompareCol(el("compareRight"), grp, state.compare.rightId, "right");
+    }
+
+    function openCompare(grp) {
+      state.compare = { groupId: grp.group_id, leftId: grp.items[0].id, rightId: (grp.items[1] || grp.items[0]).id };
+      renderCompare();
+      el("compareModal").classList.add("open");
+    }
+
+    function showPreview({ title, summary, rows, confirmText, danger, onConfirm }) {
+      el("previewTitle").textContent = title;
+      el("previewSummary").textContent = summary;
+      const box = el("previewRows");
+      box.replaceChildren();
+      for (const r of rows) {
+        box.appendChild(h("div", { class: "preview-row mono" }, [
+          h("div", { text: r.top }),
+          r.sub ? h("div", { style: "color: var(--subtle); margin-top: 2px;", text: r.sub }) : null,
+        ]));
+      }
+      const btn = el("previewConfirm");
+      btn.textContent = confirmText;
+      btn.className = `btn btn-sm ${danger ? "btn-danger" : "btn-primary"}`;
+      btn.disabled = rows.length === 0;
+      state.pendingConfirm = onConfirm;
+      el("previewModal").classList.add("open");
+    }
+
+    // Exports
+    function download(text, name, mime) {
+      const url = URL.createObjectURL(new Blob([text], { type: mime }));
+      const a = document.createElement("a");
+      a.href = url; a.download = name; a.click();
+      URL.revokeObjectURL(url);
+    }
+
+    function exportCsv() {
+      if (!state.report) return;
+      const esc = (v) => `"${String(v ?? "").replaceAll('"', '""')}"`;
+      const rows = [["group_id", "match_type", "role", "similarity", "path", "size_bytes", "width", "height"].join(",")];
+      for (const g of state.report.groups || []) {
+        for (const i of g.items || []) {
+          rows.push([g.group_id, g.match_type, state.selected.has(i.id) ? "quarantine" : "keep", i.similarity_to_keep, i.path, i.size, i.width, i.height].map(esc).join(","));
+        }
+      }
+      download(rows.join("\n"), "duplicates.csv", "text/csv;charset=utf-8");
+    }
+
+    // Events
+    document.querySelectorAll("[data-close]").forEach((b) => b.addEventListener("click", () => el(b.dataset.close).classList.remove("open")));
+    document.querySelectorAll(".backdrop").forEach((m) => m.addEventListener("click", (e) => { if (e.target === m) m.classList.remove("open"); }));
+    window.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") document.querySelectorAll(".backdrop.open").forEach((m) => m.classList.remove("open"));
+    });
+
+    el("btnAddFolderBrowse").addEventListener("click", () => openBrowser({ title: "Add folder to scan", onSelect: addFolder }));
+    el("btnAddFolderBtn").addEventListener("click", () => openBrowser({ title: "Add folder to scan", onSelect: addFolder }));
+    el("btnScan").addEventListener("click", startScan);
+    el("btnOpenExisting").addEventListener("click", () => el("existingModal").classList.add("open"));
+
+    el("navDuplicates").addEventListener("click", () => setView("duplicates"));
+    el("navQuarantine").addEventListener("click", () => setView("quarantine"));
+    el("navSystem").addEventListener("click", () => el("systemModal").classList.add("open"));
+    el("btnRefreshSys").addEventListener("click", () => api("/api/status").then(applyStatus).catch((e) => toast(e.message, "error")));
+
+    el("btnToggleLog").addEventListener("click", () => {
+      const log = el("progressLog");
+      log.style.display = log.style.display === "none" ? "block" : "none";
+    });
+
+    document.querySelectorAll(".filter-link").forEach((b) => b.addEventListener("click", () => {
+      document.querySelectorAll(".filter-link").forEach((x) => x.classList.remove("active"));
+      b.classList.add("active");
+      state.filter = b.dataset.filter;
+      renderDuplicates();
+    }));
+
+    el("sortSelect").addEventListener("change", (e) => { state.sort = e.target.value; renderDuplicates(); });
+    el("thresholdRange").addEventListener("input", (e) => { el("thresholdVal").textContent = Number(e.target.value).toFixed(2); });
+    el("thresholdRange").addEventListener("change", () => {
+      if (state.indexDir && state.report) {
+        queryDuplicates(state.indexDir).catch((e) => toast(e.message, "error"));
+      }
+    });
+
+    el("btnExportJson").addEventListener("click", () => state.report && download(JSON.stringify(state.report, null, 2), "duplicates.json", "application/json"));
+    el("btnExportCsv").addEventListener("click", exportCsv);
+
+    el("btnSelectBest").addEventListener("click", () => { selectRecommended(); renderDuplicates(); });
+    el("btnClearSel").addEventListener("click", () => { state.selected.clear(); renderDuplicates(); });
+    el("btnPickReview").addEventListener("click", () => openBrowser({ title: "Quarantine destination", startPath: state.reviewDir, onSelect: (p) => { state.reviewDir = p; toast(`Destination: ${p}`, "ok"); } }));
+    el("btnPreviewMove").addEventListener("click", () => runMove(true));
+    el("btnMoveSelected").addEventListener("click", () => {
+      const { count, bytes } = selectedStats();
+      const rows = [];
+      for (const g of state.report?.groups || []) {
+        for (const i of g.items || []) if (state.selected.has(i.id)) rows.push({ top: i.path, sub: `${i.size_human} → ${state.reviewDir}` });
+      }
+      showPreview({
+        title: "Move to quarantine",
+        summary: `Move ${count} file(s) (${fmtBytes(bytes)}) to ${state.reviewDir}. Reversible anytime.`,
+        rows,
+        confirmText: `Move ${count}`,
+        danger: true,
+        onConfirm: () => runMove(false),
+      });
+    });
+
+    el("previewConfirm").addEventListener("click", async () => {
+      const fn = state.pendingConfirm;
+      state.pendingConfirm = null;
+      el("previewModal").classList.remove("open");
+      if (fn) await fn();
+    });
+
+    el("browserHome").addEventListener("click", () => loadBrowser(state.browser.home));
+    el("browserUp").addEventListener("click", () => state.browser.parent && loadBrowser(state.browser.parent));
+    el("browserGo").addEventListener("click", () => loadBrowser(el("browserPath").value.trim()));
+    el("browserPath").addEventListener("keydown", (e) => { if (e.key === "Enter") loadBrowser(el("browserPath").value.trim()); });
+    el("browserHidden").addEventListener("change", () => loadBrowser(state.browser.current));
+    el("browserChoose").addEventListener("click", () => {
+      const cb = state.browser.onSelect;
+      const chosen = state.browser.current || el("browserPath").value.trim();
+      el("browserModal").classList.remove("open");
+      if (cb && chosen) cb(chosen);
+    });
+
+    el("btnBrowseExistingIndex").addEventListener("click", () => openBrowser({ title: "Select FAISS index folder", startPath: state.indexDir, onSelect: (p) => { el("existingIndexInput").value = p; } }));
+    el("btnLoadExistingIndex").addEventListener("click", async () => {
+      el("existingModal").classList.remove("open");
+      try { await queryDuplicates(el("existingIndexInput").value.trim()); } catch (err) { toast(err.message, "error"); }
+    });
+    el("btnBrowseExistingReport").addEventListener("click", () => openBrowser({ title: "Select report.json", mode: "file", extensions: [".json"], onSelect: (p) => { el("existingReportInput").value = p; } }));
+    el("btnLoadExistingReport").addEventListener("click", async () => {
+      try {
+        const res = await api("/api/load-report", { method: "POST", body: JSON.stringify({ report_path: el("existingReportInput").value.trim() }) });
+        el("existingModal").classList.remove("open");
+        state.report = res.report;
+        selectRecommended();
+        setView("duplicates");
+        toast(`Loaded ${res.report.summary.total_groups} group(s)`, "ok");
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+
+    // Boot
+    renderFolders();
+    api("/api/status").then(applyStatus).catch((e) => toast(e.message, "error"));
+  </script>
+</body>
+</html>

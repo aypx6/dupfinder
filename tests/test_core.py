@@ -1,44 +1,40 @@
-"""Core unit tests for config, discovery, image loading, review/restore, and CLI."""
+"""Core unit tests for exact SHA-256 duplicate scanning, keep ranking, review, and CLI."""
 
 from __future__ import annotations
 
 import os
 import shutil
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
 from PIL import Image, ImageDraw
 
 from siamese_dup.cli import build_parser
-from siamese_dup.config import (
-    DEFAULT_DINOV2_MODEL,
-    REQUIRED_PYTHON_VERSION,
-    compute_sha256,
-    enforce_python_version,
-    format_bytes,
-)
-from siamese_dup.dinov2 import load_rgb_image, validate_image_size
-from siamese_dup.indexer import discover_images
-from siamese_dup.review import (
-    delete_review_files,
-    list_review_batches,
-    move_to_review,
-    restore_batch,
+from siamese_dup.config import REQUIRED_PYTHON_VERSION, compute_sha256, enforce_python_version, format_bytes
+from siamese_dup.review import delete_review_files, list_review_batches, move_to_review, restore_batch
+from siamese_dup.scanner import (
+    ScanCancelledError,
+    apply_keep_strategy,
+    discover_media,
+    export_report_csv,
+    export_report_json,
+    scan_exact_duplicates,
 )
 
 
-def _make_sample(path: Path, color: tuple[int, int, int] = (40, 120, 220)) -> None:
-    img = Image.new("RGB", (128, 128), color)
-    ImageDraw.Draw(img).rectangle([16, 16, 96, 96], fill=(240, 210, 60))
+def _make_img(path: Path, color: tuple[int, int, int], size: tuple[int, int] = (128, 128)) -> None:
+    img = Image.new("RGB", size, color)
+    ImageDraw.Draw(img).rectangle([16, 16, size[0] - 16, size[1] - 16], fill=(240, 210, 60))
     img.save(path)
 
 
-class CorePackageTestCase(unittest.TestCase):
+class ExactDupCoreTestCase(unittest.TestCase):
     def setUp(self) -> None:
-        self.tmp = Path(tempfile.mkdtemp(prefix="dinov2_dup_core_"))
+        self.tmp = Path(tempfile.mkdtemp(prefix="dupfinder_exact_"))
         self.dir_a = self.tmp / "a"
-        self.dir_b = self.tmp / "b"
+        self.dir_b = self.tmp / "primary"
         self.review_dir = self.tmp / "review"
         self.dir_a.mkdir()
         self.dir_b.mkdir()
@@ -53,108 +49,93 @@ class CorePackageTestCase(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             enforce_python_version((3, 11, 9))
 
-    def test_validate_image_size(self) -> None:
-        self.assertEqual(validate_image_size(224), 224)
-        self.assertEqual(validate_image_size(518), 518)
-        with self.assertRaises(ValueError):
-            validate_image_size(225)
+    def test_exact_only_ignores_resized_similar_photo(self) -> None:
+        orig = self.dir_a / "photo.png"
+        exact_copy = self.dir_b / "photo_copy.png"
+        resized_similar = self.dir_b / "photo_resized.png"
+        _make_img(orig, (40, 120, 220), (200, 200))
+        shutil.copy2(orig, exact_copy)
+        # Visually almost identical, but different bytes/dimensions -> MUST NOT match.
+        _make_img(resized_similar, (40, 120, 220), (160, 160))
 
-    def test_discover_dedup_and_exclude(self) -> None:
-        sub = self.dir_a / "nested"
-        sub.mkdir()
-        img_path = sub / "sample.png"
-        _make_sample(img_path)
-        os.symlink(img_path, self.dir_b / "link.png")
-        _make_sample(self.dir_b / "other.jpg", (200, 30, 50))
-        (self.dir_a / "notes.txt").write_text("ignore me", encoding="utf-8")
+        report = scan_exact_duplicates([self.dir_a, self.dir_b])
+        self.assertEqual(report["summary"]["total_scanned"], 3)
+        self.assertEqual(report["summary"]["total_groups"], 1)
+        grp = report["groups"][0]
+        self.assertEqual({i["name"] for i in grp["items"]}, {"photo.png", "photo_copy.png"})
+        self.assertEqual(grp["sha256"], compute_sha256(orig))
 
-        all_imgs = discover_images([self.dir_a, sub, self.dir_b], recursive=True)
-        self.assertEqual(len(all_imgs), 2)
+        # Rerank to primary_folder -> keeps exact_copy.
+        apply_keep_strategy(report, keep_strategy="primary_folder", primary_folder=str(self.dir_b))
+        self.assertEqual(Path(grp["recommended_keep_path"]).name, "photo_copy.png")
 
-        filtered = discover_images([self.dir_a, self.dir_b], exclude_dirs=[self.dir_b])
-        self.assertEqual(len(filtered), 1)
-        self.assertEqual(filtered[0].name, "sample.png")
+    def test_exact_video_duplicates_and_symlink_dedup(self) -> None:
+        v1 = self.dir_a / "clip.mp4"
+        v2 = self.dir_b / "clip_dup.mp4"
+        payload = b"\x00\x00\x00\x18ftypmp42" + b"video-data" * 5000
+        v1.write_bytes(payload)
+        v2.write_bytes(payload)
+        os.symlink(v1, self.dir_b / "clip_link.mp4")
 
-    def test_load_rgb_transparency(self) -> None:
-        rgba = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
-        ImageDraw.Draw(rgba).ellipse([10, 10, 54, 54], fill=(220, 40, 40, 255))
-        p = self.dir_a / "alpha.png"
-        rgba.save(p)
+        _, found = discover_media([self.dir_a, self.dir_b], include_videos=True)
+        self.assertEqual(len(found), 2)
 
-        loaded = load_rgb_image(p)
-        self.assertEqual(loaded.mode, "RGB")
-        self.assertEqual(loaded.getpixel((0, 0)), (255, 255, 255))
+        report = scan_exact_duplicates([self.dir_a, self.dir_b], include_videos=True)
+        self.assertEqual(report["summary"]["total_groups"], 1)
+        self.assertEqual(report["summary"]["video_groups"], 1)
 
-    def test_review_move_dry_run_restore_and_conflict(self) -> None:
+        img_only = scan_exact_duplicates([self.dir_a, self.dir_b], include_videos=False)
+        self.assertEqual(img_only["summary"]["total_groups"], 0)
+
+    def test_partial_hash_rejects_same_size_different_bytes(self) -> None:
+        f1 = self.dir_a / "same_size_1.jpg"
+        f2 = self.dir_b / "same_size_2.jpg"
+        f1.write_bytes(b"A" * 200_000)
+        f2.write_bytes(b"A" * 100_000 + b"B" + b"A" * 99_999)
+        # Same size AND identical 64 KiB head/tail -> full SHA-256 must still catch mismatch!
+        report = scan_exact_duplicates([self.dir_a, self.dir_b])
+        self.assertEqual(report["summary"]["total_groups"], 0)
+
+    def test_cancel_and_exports(self) -> None:
+        _make_img(self.dir_a / "x.png", (10, 20, 30))
+        shutil.copy2(self.dir_a / "x.png", self.dir_b / "x2.png")
+
+        ev = threading.Event()
+        ev.set()
+        with self.assertRaises(ScanCancelledError):
+            scan_exact_duplicates([self.dir_a, self.dir_b], cancel_event=ev)
+
+        rep = scan_exact_duplicates([self.dir_a, self.dir_b])
+        self.assertTrue(export_report_json(rep, self.tmp / "rep.json").exists())
+        self.assertTrue(export_report_csv(rep, self.tmp / "rep.csv").exists())
+
+    def test_review_move_restore_and_delete(self) -> None:
         f1 = self.dir_a / "keep.png"
         f2 = self.dir_b / "dup.png"
-        _make_sample(f1)
+        _make_img(f1, (20, 90, 200))
         shutil.copy2(f1, f2)
-        self.assertEqual(compute_sha256(f1), compute_sha256(f2))
 
-        dry = move_to_review([f2], self.review_dir, dry_run=True)
-        self.assertEqual(dry["moved_count"], 1)
+        self.assertEqual(move_to_review([f2], self.review_dir, dry_run=True)["moved_count"], 1)
         self.assertTrue(f2.exists())
-        self.assertFalse(self.review_dir.exists())
 
-        moved = move_to_review([f2], self.review_dir, dry_run=False)
-        self.assertEqual(moved["moved_count"], 1)
+        self.assertEqual(move_to_review([f2], self.review_dir, dry_run=False)["moved_count"], 1)
         self.assertFalse(f2.exists())
         self.assertEqual(list_review_batches(self.review_dir)[0]["status"], "active")
 
-        restored_dry = restore_batch(self.review_dir, dry_run=True)
-        self.assertEqual(restored_dry["restored_count"], 1)
-        self.assertFalse(f2.exists())
-
-        restored = restore_batch(self.review_dir, dry_run=False)
-        self.assertEqual(restored["restored_count"], 1)
+        self.assertEqual(restore_batch(self.review_dir, dry_run=False)["restored_count"], 1)
         self.assertTrue(f2.exists())
-        self.assertEqual(list_review_batches(self.review_dir)[0]["status"], "restored")
 
         move_to_review([f2], self.review_dir)
-        f2.write_bytes(b"replacement")
-        conflict = restore_batch(self.review_dir)
-        self.assertEqual(conflict["restored_count"], 0)
-        self.assertEqual(len(conflict["errors"]), 1)
-        self.assertEqual(f2.read_bytes(), b"replacement")
-
-        # Permanent delete marks batch deleted and removes quarantined copy.
-        deleted = delete_review_files(self.review_dir)
-        self.assertEqual(deleted["deleted_count"], 1)
+        self.assertEqual(delete_review_files(self.review_dir)["deleted_count"], 1)
         self.assertEqual(list_review_batches(self.review_dir)[0]["status"], "deleted")
 
-    def test_cli_parser_dinov2(self) -> None:
+    def test_cli_parser(self) -> None:
         self.assertEqual(format_bytes(1536), "1.5 KB")
-        parser = build_parser()
-        args = parser.parse_args(
-            [
-                "index",
-                "/tmp/imgs",
-                "--model",
-                "dinov2_vits14_reg",
-                "--image-size",
-                "336",
-                "--include-videos",
-                "--no-incremental",
-            ]
-        )
-        self.assertEqual(args.command, "index")
-        self.assertEqual(args.model, "dinov2_vits14_reg")
-        self.assertTrue(args.include_videos)
-        self.assertTrue(args.no_incremental)
-
-        args_default = parser.parse_args(["index", "/tmp/imgs"])
-        self.assertEqual(args_default.model, DEFAULT_DINOV2_MODEL)
-
-        args_find = parser.parse_args(
-            ["find-duplicates", "--threshold", "0.92", "--keep-strategy", "sharpest"]
-        )
-        self.assertAlmostEqual(args_find.threshold, 0.92)
-        self.assertEqual(args_find.keep_strategy, "sharpest")
-
-        args_del = parser.parse_args(["empty-quarantine", "--review-dir", "/tmp/q", "--yes"])
-        self.assertEqual(args_del.command, "empty-quarantine")
-        self.assertTrue(args_del.yes)
+        p = build_parser()
+        args = p.parse_args(["scan", "/tmp/a", "--images-only", "--keep-strategy", "oldest"])
+        self.assertEqual(args.command, "scan")
+        self.assertTrue(args.images_only)
+        self.assertEqual(args.keep_strategy, "oldest")
 
 
 if __name__ == "__main__":

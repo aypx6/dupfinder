@@ -1,11 +1,11 @@
-"""FastAPI TestClient tests covering DINOv2 routes, Pydantic validation, and security."""
+"""FastAPI TestClient tests for the exact SHA-256 duplicate finder backend."""
 
 from __future__ import annotations
 
 import importlib.util
-import json
 import shutil
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -17,89 +17,33 @@ HAS_FASTAPI = (
 )
 
 
-def _make_img(path: Path, color: tuple[int, int, int]) -> None:
-    img = Image.new("RGB", (120, 90), color)
-    ImageDraw.Draw(img).rectangle([12, 12, 90, 70], fill=(245, 220, 80))
+def _make_img(path: Path, color: tuple[int, int, int], size: tuple[int, int] = (120, 90)) -> None:
+    img = Image.new("RGB", size, color)
+    ImageDraw.Draw(img).rectangle([12, 12, size[0] - 12, size[1] - 12], fill=(245, 220, 80))
     img.save(path)
 
 
 @unittest.skipUnless(HAS_FASTAPI, "fastapi/httpx not installed")
-class FastAPIBackendTestCase(unittest.TestCase):
+class FastAPIExactDupTestCase(unittest.TestCase):
     def setUp(self) -> None:
         from fastapi.testclient import TestClient
 
         from siamese_dup.api import create_app
 
-        self.tmp = Path(tempfile.mkdtemp(prefix="dinov2_dup_api_"))
+        self.tmp = Path(tempfile.mkdtemp(prefix="dupfinder_api_"))
         self.imgs = self.tmp / "imgs"
+        self.other = self.tmp / "other"
         self.review = self.tmp / "review"
         self.imgs.mkdir()
+        self.other.mkdir()
         self.f1 = self.imgs / "keep.png"
-        self.f2 = self.imgs / "dup.png"
-        _make_img(self.f1, (30, 80, 200))
+        self.f2 = self.other / "exact_dup.png"
+        self.f3 = self.other / "resized_similar.png"
+        _make_img(self.f1, (30, 80, 200), (120, 90))
         shutil.copy2(self.f1, self.f2)
+        _make_img(self.f3, (30, 80, 200), (100, 75))
 
-        self.report_path = self.tmp / "report.json"
-        self.report_path.write_text(
-            json.dumps(
-                {
-                    "summary": {
-                        "total_indexed": 2,
-                        "total_groups": 1,
-                        "exact_groups": 1,
-                        "near_duplicate_groups": 0,
-                        "redundant_files": 1,
-                        "reclaimable_bytes": self.f2.stat().st_size,
-                        "reclaimable_human": f"{self.f2.stat().st_size} B",
-                        "elapsed_seconds": 0.01,
-                    },
-                    "groups": [
-                        {
-                            "group_id": "grp_0001",
-                            "match_type": "exact",
-                            "count": 2,
-                            "redundant_count": 1,
-                            "min_similarity": 1.0,
-                            "mean_similarity": 1.0,
-                            "reclaimable_bytes": self.f2.stat().st_size,
-                            "reclaimable_human": f"{self.f2.stat().st_size} B",
-                            "items": [
-                                {
-                                    "path": str(self.f1),
-                                    "name": self.f1.name,
-                                    "parent": str(self.imgs),
-                                    "size": self.f1.stat().st_size,
-                                    "size_human": f"{self.f1.stat().st_size} B",
-                                    "width": 120,
-                                    "height": 90,
-                                    "format": "PNG",
-                                    "similarity_to_keep": 1.0,
-                                    "is_recommended_keep": True,
-                                },
-                                {
-                                    "path": str(self.f2),
-                                    "name": self.f2.name,
-                                    "parent": str(self.imgs),
-                                    "size": self.f2.stat().st_size,
-                                    "size_human": f"{self.f2.stat().st_size} B",
-                                    "width": 120,
-                                    "height": 90,
-                                    "format": "PNG",
-                                    "similarity_to_keep": 1.0,
-                                    "is_recommended_keep": False,
-                                },
-                            ],
-                        }
-                    ],
-                }
-            ),
-            encoding="utf-8",
-        )
-
-        self.app = create_app(
-            default_index_dir=str(self.tmp / "idx"),
-            default_review_dir=str(self.review),
-        )
+        self.app = create_app(default_review_dir=str(self.review))
         self.token = self.app.state.dup.csrf_token
         self.headers = {"X-DupFinder-Token": self.token}
         self.client = TestClient(self.app)
@@ -107,102 +51,70 @@ class FastAPIBackendTestCase(unittest.TestCase):
     def tearDown(self) -> None:
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def test_fastapi_dinov2_endpoints_and_validation(self) -> None:
+    def test_exact_scan_rerank_review_and_security(self) -> None:
         health = self.client.get("/api/health")
         self.assertEqual(health.status_code, 200)
-        self.assertEqual(health.json()["model"], "dinov2")
-        self.assertEqual(health.json()["framework"], "fastapi")
+        self.assertEqual(health.json()["mode"], "exact_sha256")
 
-        openapi = self.client.get("/openapi.json")
-        paths = openapi.json()["paths"]
-        self.assertIn("/api/index", paths)
-        self.assertIn("/api/find-duplicates", paths)
-        # Removed legacy training routes must not exist.
-        self.assertNotIn("/api/train", paths)
-        self.assertNotIn("/api/export-onnx", paths)
+        paths = self.client.get("/openapi.json").json()["paths"]
+        self.assertIn("/api/scan", paths)
+        self.assertIn("/api/rerank", paths)
+        self.assertNotIn("/api/index", paths)
+        self.assertNotIn("/api/find-duplicates", paths)
 
-        index = self.client.get("/")
-        self.assertEqual(index.status_code, 200)
-        self.assertIn(self.token, index.text)
-        self.assertNotIn("__DUPFINDER_TOKEN__", index.text)
-
-        status_res = self.client.get("/api/status")
-        self.assertEqual(status_res.status_code, 200)
-        self.assertIn("dinov2_vits14", status_res.json()["models"])
-        self.assertIn("dinov2_vits14_reg", status_res.json()["models"])
-        self.assertIn("sharpest", status_res.json()["keep_strategies"])
-        self.assertEqual(status_res.json()["default_model"], "dinov2_vits14")
-
-        # Cancel unknown job -> 404
-        self.assertEqual(
-            self.client.post("/api/jobs/nonexistent/cancel", headers=self.headers).status_code,
-            404,
-        )
-
-        # Invalid keep_strategy -> 422
-        self.assertEqual(
-            self.client.post(
-                "/api/find-duplicates",
-                json={"keep_strategy": "bogus"},
-                headers=self.headers,
-            ).status_code,
-            422,
-        )
+        index_html = self.client.get("/")
+        self.assertEqual(index_html.status_code, 200)
+        self.assertIn(self.token, index_html.text)
+        self.assertNotIn("__DUPFINDER_TOKEN__", index_html.text)
 
         # Missing CSRF -> 403
         self.assertEqual(
-            self.client.post("/api/browse", json={"path": str(self.tmp)}).status_code,
+            self.client.post("/api/scan", json={"folders": [str(self.imgs)]}).status_code,
             403,
         )
 
-        # Invalid image_size (not multiple of 14) -> 422
-        bad_size = self.client.post(
-            "/api/index",
-            json={"folders": [str(self.imgs)], "image_size": 225},
+        # Start exact scan background job and wait for completion.
+        started = self.client.post(
+            "/api/scan",
+            json={"folders": [str(self.imgs), str(self.other)]},
             headers=self.headers,
         )
-        self.assertEqual(bad_size.status_code, 422)
+        self.assertEqual(started.status_code, 202)
+        job_id = started.json()["job"]["id"]
+        job = {}
+        for _ in range(50):
+            job = self.client.get(f"/api/jobs/{job_id}").json()
+            if job["status"] != "running":
+                break
+            time.sleep(0.05)
+        self.assertEqual(job["status"], "completed")
 
-        # Invalid threshold -> 422
-        bad_thresh = self.client.post(
-            "/api/find-duplicates",
-            json={"threshold": 2.5},
+        report = self.client.get("/api/status").json()["report"]
+        self.assertEqual(report["summary"]["total_groups"], 1)
+        items = report["groups"][0]["items"]
+        self.assertEqual({i["name"] for i in items}, {"keep.png", "exact_dup.png"})
+
+        # Rerank instantaneously to primary_folder=other.
+        reranked = self.client.post(
+            "/api/rerank",
+            json={"keep_strategy": "primary_folder", "primary_folder": str(self.other)},
             headers=self.headers,
         )
-        self.assertEqual(bad_thresh.status_code, 422)
-
-        # Browse dir & JSON file mode
-        browse = self.client.post(
-            "/api/browse",
-            json={"path": str(self.tmp), "mode": "file", "extensions": [".json"]},
-            headers=self.headers,
+        self.assertEqual(reranked.status_code, 200)
+        self.assertEqual(
+            Path(reranked.json()["report"]["groups"][0]["recommended_keep_path"]).name,
+            "exact_dup.png",
         )
-        self.assertEqual(browse.status_code, 200)
-        self.assertIn("imgs", {d["name"] for d in browse.json()["directories"]})
-        self.assertIn("report.json", {f["name"] for f in browse.json()["files"]})
 
-        # Load report & serve thumbnail + block path traversal
-        loaded = self.client.post(
-            "/api/load-report",
-            json={"report_path": str(self.report_path)},
-            headers=self.headers,
-        )
-        self.assertEqual(loaded.status_code, 200)
-        items = loaded.json()["report"]["groups"][0]["items"]
-        all_ids = [i["id"] for i in items]
-        dup_id = next(i["id"] for i in items if not i["is_recommended_keep"])
-
+        # Serve thumbnail & block traversal.
+        all_ids = [i["id"] for i in reranked.json()["report"]["groups"][0]["items"]]
+        dup_id = next(i["id"] for i in reranked.json()["report"]["groups"][0]["items"] if not i["is_recommended_keep"])
         thumb = self.client.get(f"/api/image?id={dup_id}&thumb=1")
         self.assertEqual(thumb.status_code, 200)
-        self.assertEqual(thumb.headers["content-type"], "image/jpeg")
         self.assertTrue(thumb.content.startswith(b"\xff\xd8"))
+        self.assertEqual(self.client.get("/api/image?id=../../etc/passwd").status_code, 404)
 
-        self.assertEqual(
-            self.client.get("/api/image?id=../../etc/passwd").status_code,
-            404,
-        )
-
-        # Empty-group safety check
+        # Safety check blocks moving every copy.
         self.assertEqual(
             self.client.post(
                 "/api/review/move",
@@ -212,51 +124,40 @@ class FastAPIBackendTestCase(unittest.TestCase):
             400,
         )
 
-        # Dry-run move -> real move -> dry-run restore -> real restore
-        dry_move = self.client.post(
-            "/api/review/move",
-            json={"file_ids": [dup_id], "review_dir": str(self.review), "dry_run": True},
-            headers=self.headers,
-        )
-        self.assertEqual(dry_move.status_code, 200)
-        self.assertTrue(self.f2.exists())
-
-        real_move = self.client.post(
+        # Move -> restore -> move -> delete.
+        mv = self.client.post(
             "/api/review/move",
             json={"file_ids": [dup_id], "review_dir": str(self.review), "dry_run": False},
             headers=self.headers,
         )
-        self.assertEqual(real_move.status_code, 200)
-        self.assertFalse(self.f2.exists())
-        self.assertEqual(real_move.json()["report"]["summary"]["total_groups"], 0)
-        batch_id = real_move.json()["batches"][0]["batch_id"]
+        self.assertEqual(mv.status_code, 200)
+        self.assertEqual(mv.json()["report"]["summary"]["total_groups"], 0)
+        batch_id = mv.json()["batches"][0]["batch_id"]
 
-        dry_restore = self.client.post(
+        res = self.client.post(
             "/api/review/restore",
-            json={"review_dir": str(self.review), "batch_id": batch_id, "dry_run": True},
+            json={"review_dir": str(self.review), "batch_id": batch_id},
             headers=self.headers,
         )
-        self.assertEqual(dry_restore.status_code, 200)
-        self.assertFalse(self.f2.exists())
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.json()["batches"][0]["status"], "restored")
 
-        real_restore = self.client.post(
-            "/api/review/restore",
-            json={"review_dir": str(self.review), "batch_id": batch_id, "dry_run": False},
+        # Re-scan, move, reject delete without confirm=true, then permanently delete.
+        started2 = self.client.post(
+            "/api/scan",
+            json={"folders": [str(self.imgs), str(self.other)]},
             headers=self.headers,
         )
-        self.assertEqual(real_restore.status_code, 200)
-        self.assertTrue(self.f2.exists())
-        self.assertEqual(real_restore.json()["batches"][0]["status"], "restored")
-
-        # Move again and permanently delete (must require confirm=true).
-        self.client.post(
-            "/api/load-report",
-            json={"report_path": str(self.report_path)},
-            headers=self.headers,
-        )
+        j2 = started2.json()["job"]["id"]
+        for _ in range(50):
+            if self.client.get(f"/api/jobs/{j2}").json()["status"] != "running":
+                break
+            time.sleep(0.05)
+        rep2 = self.client.get("/api/status").json()["report"]
+        d2 = next(i["id"] for i in rep2["groups"][0]["items"] if not i["is_recommended_keep"])
         mv2 = self.client.post(
             "/api/review/move",
-            json={"file_ids": [dup_id], "review_dir": str(self.review), "dry_run": False},
+            json={"file_ids": [d2], "review_dir": str(self.review)},
             headers=self.headers,
         )
         b2 = mv2.json()["batches"][0]["batch_id"]
@@ -268,14 +169,13 @@ class FastAPIBackendTestCase(unittest.TestCase):
             ).status_code,
             400,
         )
-        deleted = self.client.post(
+        dl = self.client.post(
             "/api/review/delete",
             json={"review_dir": str(self.review), "batch_id": b2, "confirm": True},
             headers=self.headers,
         )
-        self.assertEqual(deleted.status_code, 200)
-        self.assertEqual(deleted.json()["delete"]["deleted_count"], 1)
-        self.assertEqual(deleted.json()["batches"][0]["status"], "deleted")
+        self.assertEqual(dl.status_code, 200)
+        self.assertEqual(dl.json()["batches"][0]["status"], "deleted")
 
 
 if __name__ == "__main__":

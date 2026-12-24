@@ -1,16 +1,7 @@
-# Core image & numerics
-numpy>=1.24.0
+# Core image metadata & thumbnails
 Pillow>=10.0.0
-tqdm>=4.66.0
 
 # FastAPI backend & ASGI server
 fastapi>=0.115.0
 uvicorn[standard]>=0.30.0
 pydantic>=2.7.0
-
-# Pretrained DINOv2 encoder (install CUDA wheel on NVIDIA GPUs)
-torch>=2.1.0
-torchvision>=0.16.0
-
-# Exact cosine similarity search (FAISS IndexFlatIP)
-faiss-cpu>=1.7.4

@@ -3,21 +3,16 @@ requires = ["setuptools>=65.0", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "siamese-dup"
-version = "2.1.0"
-description = "Pretrained DINOv2 + FAISS duplicate and near-duplicate image/video detector with a FastAPI backend."
+name = "dupfinder"
+version = "3.0.0"
+description = "Fast exact duplicate image and video finder using SHA-256 with a FastAPI backend."
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
-    "numpy>=1.24.0",
     "Pillow>=10.0.0",
     "fastapi>=0.115.0",
     "uvicorn[standard]>=0.30.0",
     "pydantic>=2.7.0",
-    "torch>=2.1.0",
-    "torchvision>=0.16.0",
-    "faiss-cpu>=1.7.4",
-    "tqdm>=4.66.0",
 ]
 
 [project.optional-dependencies]
@@ -32,6 +27,7 @@ dev = [
 
 [project.scripts]
 siamese-dup = "siamese_dup.cli:main"
+dupfinder = "siamese_dup.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["siamese_dup*"]

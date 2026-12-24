@@ -1,8 +1,8 @@
 # DupFinder
 
-Fast, lightweight **exact duplicate** image and video finder backed by **FastAPI** and a minimalist sidebar web UI.
+Fast, lightweight duplicate image and video finder backed by **FastAPI**, a modern zero-build **web UI** (dark/light themes), and a **CLI**.
 
-Uses a 3-stage exact pipeline (**byte size pre-filter → partial `blake2b` hash → full streaming SHA-256**) so it finds **only 100% byte-for-byte identical copies** — no ML models, no PyTorch, no FAISS, and zero false positives.
+Never relies on filenames or titles. Matches **100% exact file bytes (`SHA-256`)** and **100% exact decoded pixels** by default — with an **opt-in perceptual mode (`pHash` / `dHash`)** when you also want to catch resized or lossy-compressed copies.
 
 ## How It Works (Flowchart)
 
@@ -10,16 +10,19 @@ Uses a 3-stage exact pipeline (**byte size pre-filter → partial `blake2b` hash
 flowchart TD
     A["Input Folders (Web UI or CLI)"] --> B["Discover Media Files"]
     B --> B1["Deduplicate overlapping paths and symlinks"]
-    B1 --> C["Stage 1: Group by Exact Byte Size"]
-    C -->|"Unique size"| X1["Skip (cannot be duplicate)"]
-    C -->|"2+ files share size"| D["Stage 2: Partial blake2b Hash (64 KiB head + tail)"]
-    D -->|"No match"| X2["Skip (content differs)"]
-    D -->|"Hash match"| E["Stage 3: Full Streaming SHA-256"]
-    E -->|"No match"| X3["Skip (content differs)"]
-    E -->|"Identical SHA-256"| F["Read Metadata & Apply Keep Rule"]
-    F --> F1["shortest_path / oldest / primary_folder"]
-    F1 --> G["Review Exact Copy Groups"]
-    G --> H1["Minimalist Web UI (Compare & Shortcuts)"]
+    B1 --> C0["SQLite Cache Lookup (path, size, mtime_ns)"]
+    C0 --> C["Stage 1: Exact File Bytes (size -> blake2b -> SHA-256)"]
+    C --> D["Stage 2: Exact Decoded Pixels / Video Frames (default ON)"]
+    D --> D1["Images: header dimensions -> RGBA SHA-256 after EXIF transpose"]
+    D --> D2["Videos (if ffmpeg/OpenCV): decoded frame stream SHA-256"]
+    D1 --> E{"Opt-in: Find Similar (--similar)?"}
+    D2 --> E
+    E -->|"No (default)"| F["Detect Hardlinks & Apply Keep Strategy"]
+    E -->|"Yes"| E1["Stage 3: Pure-Python pHash/dHash & Video Keyframes"]
+    E1 --> F
+    F --> F1["shortest_path / oldest / smallest_size / most_metadata / primary_folder"]
+    F1 --> G["Review Duplicate Groups"]
+    G --> H1["Modern Web UI (Folder Diff, Compare, ETA & Cancel)"]
     G --> H2["Export JSON / CSV Report"]
     G --> H3["Dry-Run Preview"]
     H1 --> I["Move Extra Copies to Quarantine (manifest.json)"]
@@ -29,12 +32,15 @@ flowchart TD
 ```
 
 ## Features
-- **Exact copies only** — guaranteed byte-for-byte match via SHA-256 across both images and videos
-- **Blazing fast** — unique file sizes are skipped immediately without reading file contents
-- **Multi-folder scanning** — deduplicates overlapping folders and symlinks automatically; supports exclusions & non-recursive mode
-- **Optional HEIC/AVIF & video previews** — exact video matching works with zero extra packages; install `pip install -e ".[media]"` (or `ffmpeg`) for video thumbnails and HEIC/AVIF previews
-- **Smart Auto-Keep rules** — `shortest_path`, `oldest` (EXIF capture / mtime), or `primary_folder` (instant re-ranking without re-scanning)
-- **Minimalist web UI** — cancel running scans, side-by-side compare with metadata diff, keyboard shortcuts (`←/→`, `Space`, `C`, `Z`, `Esc`), dry-run preview, reversible quarantine (`manifest.json`), restore, and confirmed permanent delete
+- **Exact file bytes (default ON)** — 3-stage pipeline (`byte size → partial blake2b → streaming SHA-256`) across images and videos, completely ignoring filenames/titles
+- **Exact decoded pixels & frames (default ON)** — matches identical rendered images even across renamed files, different EXIF/comments, EXIF-only rotation, RGB vs opaque RGBA, and lossless formats (PNG ↔ BMP ↔ TIFF ↔ lossless WebP). Compares decoded video frames when `ffmpeg` or `opencv-python-headless` is installed
+- **Opt-in similar / near-duplicate mode (OFF by default)** — pure-Python `pHash` + `dHash` (adjustable Hamming threshold `0–16`, default `6`) catches resized or lossy-compressed copies (e.g., WhatsApp JPEGs), plus 5-keyframe video comparison when `ffmpeg` or OpenCV is available
+- **Persistent SQLite scan cache** — built-in `sqlite3` cache keyed by `(path, size, mtime_ns)` for fast repeat scans of large libraries (`--no-cache` / **Advanced** toggle to disable)
+- **Hardlink & symlink safety** — deduplicates symlinks and detects shared hardlink inodes so linked siblings accurately count as **`0 B`** freed
+- **Cross-folder scanning & diff** — pools multiple folders with exclusions and non-recursive mode; filter **Cross-folder only** or **`In: <folder>`** with one-click **`Mark dupes in <folder>`**
+- **5 auto-keep strategies** — `shortest_path`, `oldest`, `smallest_size`, `most_metadata`, or `primary_folder` (instant re-ranking via `/api/rerank` without re-scanning)
+- **Modern web UI** — dark/light themes, bento KPIs, live progress bar with **ETA & Cancel**, side-by-side compare with winner-highlighted metadata diff (size, EXIF count, path length, date, format, inode status), keyboard shortcuts (`←/→`, `Space`, `C`, `Z`, `Esc`), dry-run previews, reversible quarantine (`manifest.json`), restore, and confirmed permanent delete
+- **Optional HEIC/AVIF & video frame support** — install `pip install -e ".[media]"` or `ffmpeg` for HEIC/AVIF images, video thumbnails, decoded video frame hashing, and video keyframe similarity
 
 ## Folder Structure
 
@@ -48,14 +54,16 @@ dupfinder/
 │   ├── __init__.py            # Version & Python >=3.12 check
 │   ├── __main__.py            # `python -m dupfinder` entry point
 │   ├── config.py              # Extensions, keep strategies, SHA-256 helper
-│   ├── scanner.py             # Fast exact-copy scanner & JSON/CSV export
-│   ├── video.py               # Optional video thumbnail helper (OpenCV / ffmpeg)
+│   ├── cache.py               # Persistent SQLite scan cache
+│   ├── perceptual.py          # Opt-in pure-Python dHash / pHash & video frame distance
+│   ├── scanner.py             # Byte, exact pixel, hardlink & opt-in similar scanner + exports
+│   ├── video.py               # Optional OpenCV / ffmpeg thumbnails, frame hash & keyframes
 │   ├── review.py              # Reversible quarantine, restore & permanent delete
 │   ├── schemas.py             # Pydantic v2 models
 │   ├── api.py                 # FastAPI backend (`dupfinder.api:app`), `/docs`
 │   ├── cli.py                 # CLI: scan, restore, empty-quarantine, serve
 │   └── static/
-│       └── index.html         # Minimalist single-workspace web UI
+│       └── index.html         # Modern zero-build web UI (dark/light themes)
 └── tests/
     ├── test_core.py
     └── test_api.py
@@ -64,7 +72,7 @@ dupfinder/
 ## Requirements
 - **Python 3.12+**
 - **Git** (optional, to clone the repository)
-- *(Optional)* `ffmpeg` or `pip install -e ".[media]"` (`opencv-python-headless` + `pillow-heif`) for video thumbnails and HEIC/AVIF image previews. Exact byte-for-byte video deduplication works **without** these extras.
+- *(Optional)* `ffmpeg` or `pip install -e ".[media]"` (`opencv-python-headless` + `pillow-heif`) for HEIC/AVIF previews, video thumbnails, decoded video frame hashing, and video keyframe similarity. Byte-exact video deduplication works **without** these extras.
 
 ---
 
@@ -86,7 +94,7 @@ python -m pip install --upgrade pip
 pip install -r requirements.txt
 pip install -e .
 
-# Optional: HEIC/AVIF + video thumbnail previews
+# Optional: HEIC/AVIF + video thumbnails, frame hashing & keyframe similarity
 pip install -e ".[media]"
 # (Ubuntu/Debian ffmpeg alternative: sudo apt install ffmpeg)
 
@@ -113,7 +121,7 @@ python -m pip install --upgrade pip
 pip install -r requirements.txt
 pip install -e .
 
-# Optional: HEIC/AVIF + video thumbnail previews
+# Optional: HEIC/AVIF + video thumbnails, frame hashing & keyframe similarity
 pip install -e ".[media]"
 # (Homebrew ffmpeg alternative: brew install ffmpeg)
 
@@ -140,7 +148,7 @@ python -m pip install --upgrade pip
 pip install -r requirements.txt
 pip install -e .
 
-# Optional: HEIC/AVIF + video thumbnail previews
+# Optional: HEIC/AVIF + video thumbnails, frame hashing & keyframe similarity
 pip install -e ".[media]"
 # (Winget ffmpeg alternative: winget install Gyan.FFmpeg)
 
@@ -164,7 +172,7 @@ python -m pip install --upgrade pip
 pip install -r requirements.txt
 pip install -e .
 
-:: Optional: HEIC/AVIF + video thumbnail previews
+:: Optional: HEIC/AVIF + video thumbnails, frame hashing & keyframe similarity
 pip install -e ".[media]"
 
 :: 4. Launch the FastAPI backend & Web UI
@@ -188,15 +196,23 @@ uvicorn dupfinder.api:app --host 127.0.0.1 --port 8000 --reload
 **Linux / macOS:**
 
 ```bash
-# Scan multiple folders for exact duplicate images & videos (report-only)
+# Scan multiple folders for exact byte & exact pixel duplicates (report-only)
 python -m dupfinder scan ~/Pictures ~/Downloads
 
-# Images only, prefer keeping oldest capture date, export reports
-python -m dupfinder scan ~/Pictures \
-  --images-only \
-  --keep-strategy oldest \
+# Byte-exact only (skip decoded pixel/frame pass)
+python -m dupfinder scan ~/Pictures --bytes-only
+
+# Opt-in similar mode (pHash/dHash), keep smallest copy, export reports
+python -m dupfinder scan ~/Pictures ~/Downloads \
+  --similar \
+  --max-hamming 6 \
+  --keep-strategy smallest_size \
   --export-json report.json \
   --export-csv report.csv
+
+# Disable SQLite cache or pick a custom cache file
+python -m dupfinder scan ~/Pictures --no-cache
+python -m dupfinder scan ~/Pictures --cache-path ~/dupfinder_cache.sqlite3
 
 # Preview & move extra copies to a reversible quarantine folder
 python -m dupfinder scan ~/Pictures --review-dir ~/dup_review --dry-run
@@ -210,13 +226,14 @@ python -m dupfinder empty-quarantine --review-dir ~/dup_review --yes
 **Windows (PowerShell):**
 
 ```powershell
-# Scan multiple folders (report-only)
+# Scan multiple folders for exact byte & exact pixel duplicates (report-only)
 python -m dupfinder scan "$env:USERPROFILE\Pictures" "$env:USERPROFILE\Downloads"
 
-# Images only, prefer keeping oldest capture date, export reports
-python -m dupfinder scan "$env:USERPROFILE\Pictures" `
-  --images-only `
-  --keep-strategy oldest `
+# Opt-in similar mode (pHash/dHash), keep smallest copy, export reports
+python -m dupfinder scan "$env:USERPROFILE\Pictures" "$env:USERPROFILE\Downloads" `
+  --similar `
+  --max-hamming 6 `
+  --keep-strategy smallest_size `
   --export-json report.json `
   --export-csv report.csv
 
@@ -245,13 +262,13 @@ python -m unittest discover -s tests -v
 
 | Method | Endpoint | Purpose |
 | --- | --- | --- |
-| `GET` | `/api/health` | Liveness check + version + mode (`exact_sha256`) |
-| `GET` | `/api/status` | Installed deps, keep strategies, active report, jobs, batches |
-| `GET` | `/api/jobs` / `/api/jobs/{id}` | Poll background scan jobs |
+| `GET` | `/api/health` | Liveness check + version + mode (`exact_bytes_and_pixels`) |
+| `GET` | `/api/status` | Installed deps, cache path, keep strategies, active report, jobs, batches |
+| `GET` | `/api/jobs` / `/api/jobs/{id}` | Poll background scan jobs (includes progress, elapsed time, and `eta_seconds`) |
 | `POST` | `/api/jobs/{id}/cancel` | Cancel a running scan job |
 | `GET` | `/api/image?id=...&thumb=1` | Serve opaque-ID image or video thumbnail |
 | `POST` | `/api/browse` | Safe directory & file browser |
-| `POST` | `/api/scan` | Start exact SHA-256 scan (`202 Accepted`) |
+| `POST` | `/api/scan` | Start scan (`match_pixels`, `include_similar`, `max_hamming`, `use_cache`; `202 Accepted`) |
 | `POST` | `/api/rerank` | Re-rank recommended keep copy without re-scanning |
 | `POST` | `/api/load-report` | Load an exported JSON report |
 | `POST` | `/api/review/move` | Preview or move selected copies to quarantine |

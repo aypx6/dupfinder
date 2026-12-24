@@ -28,7 +28,7 @@ class FastAPIExactDupTestCase(unittest.TestCase):
     def setUp(self) -> None:
         from fastapi.testclient import TestClient
 
-        from siamese_dup.api import create_app
+        from dupfinder.api import create_app
 
         self.tmp = Path(tempfile.mkdtemp(prefix="dupfinder_api_"))
         self.imgs = self.tmp / "imgs"

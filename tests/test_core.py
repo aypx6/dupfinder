@@ -11,10 +11,10 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw
 
-from siamese_dup.cli import build_parser
-from siamese_dup.config import REQUIRED_PYTHON_VERSION, compute_sha256, enforce_python_version, format_bytes
-from siamese_dup.review import delete_review_files, list_review_batches, move_to_review, restore_batch
-from siamese_dup.scanner import (
+from dupfinder.cli import build_parser
+from dupfinder.config import REQUIRED_PYTHON_VERSION, compute_sha256, enforce_python_version, format_bytes
+from dupfinder.review import delete_review_files, list_review_batches, move_to_review, restore_batch
+from dupfinder.scanner import (
     ScanCancelledError,
     apply_keep_strategy,
     discover_media,

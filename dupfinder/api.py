@@ -1,9 +1,9 @@
 """FastAPI backend for exact byte-for-byte duplicate image and video detection (SHA-256).
 
 Launch via:
-    python3 -m siamese_dup serve
+    python3 -m dupfinder serve
 or directly with Uvicorn:
-    uvicorn siamese_dup.api:app --host 127.0.0.1 --port 8000 --reload
+    uvicorn dupfinder.api:app --host 127.0.0.1 --port 8000 --reload
 """
 
 from __future__ import annotations
@@ -721,7 +721,7 @@ def run_server(
 
     if reload:
         os.environ["DUPFINDER_REVIEW_DIR"] = default_review_dir
-        uvicorn.run("siamese_dup.api:app", host=host, port=port, reload=True)
+        uvicorn.run("dupfinder.api:app", host=host, port=port, reload=True)
     else:
         fastapi_app = create_app(default_review_dir=default_review_dir)
         uvicorn.run(fastapi_app, host=host, port=port)

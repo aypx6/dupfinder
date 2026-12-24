@@ -19,15 +19,15 @@ Duplicate-Image-Finder/
 ├── pyproject.toml
 ├── requirements.txt
 ├── README.md
-├── siamese_dup/
+├── dupfinder/
 │   ├── __init__.py       # Version & Python >=3.12 check
-│   ├── __main__.py       # `python3 -m siamese_dup` entry point
+│   ├── __main__.py       # `python3 -m dupfinder` entry point
 │   ├── config.py         # Extensions, keep strategies, SHA-256 helper
 │   ├── scanner.py        # Fast exact-copy scanner & JSON/CSV export
 │   ├── video.py          # Optional video thumbnail helper (OpenCV / ffmpeg)
 │   ├── review.py         # Reversible quarantine, restore & permanent delete
 │   ├── schemas.py        # Pydantic v2 models
-│   ├── api.py            # FastAPI backend (`siamese_dup.api:app`), `/docs`
+│   ├── api.py            # FastAPI backend (`dupfinder.api:app`), `/docs`
 │   ├── cli.py            # CLI: scan, restore, empty-quarantine, serve
 │   └── static/
 │       └── index.html    # Minimalist single-workspace web UI
@@ -46,10 +46,10 @@ source .venv/bin/activate
 pip install -r requirements.txt
 
 # Start the FastAPI backend & minimalist web UI
-python3 -m siamese_dup serve --port 8000
+python3 -m dupfinder serve --port 8000
 
 # Or with Uvicorn auto-reload
-uvicorn siamese_dup.api:app --host 127.0.0.1 --port 8000 --reload
+uvicorn dupfinder.api:app --host 127.0.0.1 --port 8000 --reload
 ```
 
 - **Web UI:** `http://127.0.0.1:8000/`
@@ -61,22 +61,22 @@ uvicorn siamese_dup.api:app --host 127.0.0.1 --port 8000 --reload
 
 ```bash
 # Scan folders for exact duplicate images & videos (report-only)
-python3 -m siamese_dup scan /path/to/folder1 /path/to/folder2
+python3 -m dupfinder scan /path/to/folder1 /path/to/folder2
 
 # Images only, prefer keeping oldest capture date, export reports
-python3 -m siamese_dup scan ~/Pictures \
+python3 -m dupfinder scan ~/Pictures \
   --images-only \
   --keep-strategy oldest \
   --export-json report.json \
   --export-csv report.csv
 
 # Preview & move extra copies to a reversible quarantine folder
-python3 -m siamese_dup scan ~/Pictures --review-dir ~/dup_review --dry-run
-python3 -m siamese_dup scan ~/Pictures --review-dir ~/dup_review
+python3 -m dupfinder scan ~/Pictures --review-dir ~/dup_review --dry-run
+python3 -m dupfinder scan ~/Pictures --review-dir ~/dup_review
 
 # Restore or permanently delete quarantined files
-python3 -m siamese_dup restore --review-dir ~/dup_review
-python3 -m siamese_dup empty-quarantine --review-dir ~/dup_review --yes
+python3 -m dupfinder restore --review-dir ~/dup_review
+python3 -m dupfinder empty-quarantine --review-dir ~/dup_review --yes
 ```
 
 ## REST API Endpoints

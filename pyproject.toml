@@ -26,8 +26,7 @@ dev = [
 ]
 
 [project.scripts]
-siamese-dup = "siamese_dup.cli:main"
-dupfinder = "siamese_dup.cli:main"
+dupfinder = "dupfinder.cli:main"
 
 [tool.setuptools.packages.find]
-include = ["siamese_dup*"]
+include = ["dupfinder*"]

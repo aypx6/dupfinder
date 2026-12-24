@@ -1,4 +1,4 @@
-"""Allow running the package via `python3 -m siamese_dup`."""
+"""Allow running the package via `python3 -m dupfinder`."""
 
 from .cli import main
 

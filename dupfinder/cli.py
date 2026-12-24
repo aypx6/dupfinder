@@ -103,7 +103,7 @@ def _cmd_scan(args: argparse.Namespace) -> int:
             )
             if not args.dry_run and outcome["moved_count"]:
                 print(
-                    f"Restore anytime with: python3 -m siamese_dup restore --review-dir \"{outcome['review_dir']}\""
+                    f"Restore anytime with: python3 -m dupfinder restore --review-dir \"{outcome['review_dir']}\""
                 )
     return 0
 

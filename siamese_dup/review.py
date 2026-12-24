@@ -88,6 +88,7 @@ def move_to_review(
                     "review_path": str(dest),
                     "size": size,
                     "restored": False,
+                    "deleted": False,
                 }
             )
         except OSError as exc:
@@ -126,19 +127,25 @@ def list_review_batches(review_dir: str | Path) -> list[dict]:
     enriched: list[dict] = []
     for batch in reversed(batches):
         entries = batch.get("entries", [])
-        unrestored = sum(1 for e in entries if not e.get("restored"))
+        active_count = sum(
+            1 for e in entries if not e.get("restored") and not e.get("deleted")
+        )
+        deleted_count = sum(1 for e in entries if e.get("deleted"))
+        if active_count == 0 and deleted_count == len(entries) and entries:
+            batch_status = "deleted"
+        elif active_count == 0 and entries:
+            batch_status = "restored"
+        elif active_count < len(entries):
+            batch_status = "partial"
+        else:
+            batch_status = "active"
         enriched.append(
             {
                 **batch,
                 "total_bytes_human": format_bytes(int(batch.get("total_bytes", 0))),
-                "unrestored_count": unrestored,
-                "status": (
-                    "restored"
-                    if unrestored == 0 and entries
-                    else "partial"
-                    if unrestored < len(entries)
-                    else "active"
-                ),
+                "unrestored_count": active_count,
+                "deleted_count": deleted_count,
+                "status": batch_status,
             }
         )
     return enriched
@@ -169,7 +176,7 @@ def restore_batch(
             raise KeyError(f"Batch ID not found: {batch_id}")
     else:
         for b in reversed(batches):
-            if any(not e.get("restored") for e in b.get("entries", [])):
+            if any(not e.get("restored") and not e.get("deleted") for e in b.get("entries", [])):
                 selected = b
                 break
         if selected is None:
@@ -180,7 +187,7 @@ def restore_batch(
                 "restored_count": 0,
                 "restored": [],
                 "errors": [],
-                "message": "No un-restored batches found.",
+                "message": "No active batches found.",
             }
 
     restored: list[dict] = []
@@ -188,7 +195,7 @@ def restore_batch(
     now_iso = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
 
     for entry in selected.get("entries", []):
-        if entry.get("restored"):
+        if entry.get("restored") or entry.get("deleted"):
             continue
         review_path = Path(entry["review_path"])
         orig_path = Path(entry["original_path"])
@@ -222,5 +229,69 @@ def restore_batch(
         "dry_run": dry_run,
         "restored_count": len(restored),
         "restored": restored,
+        "errors": errors,
+    }
+
+
+def delete_review_files(
+    review_dir: str | Path,
+    *,
+    batch_id: str | None = None,
+) -> dict:
+    """Permanently delete quarantined files inside `review_dir` (for one batch or all active).
+
+    Refuses to unlink any path outside `review_dir` as a safety invariant.
+    """
+    target_dir = Path(review_dir).expanduser().resolve()
+    manifest_path = target_dir / MANIFEST_FILENAME
+    if not manifest_path.exists():
+        raise FileNotFoundError(f"No manifest.json found in review folder: {target_dir}")
+
+    manifest = _load_manifest(manifest_path)
+    batches: list[dict] = manifest.get("batches", [])
+
+    targets = batches
+    if batch_id:
+        targets = [b for b in batches if b.get("batch_id") == batch_id]
+        if not targets:
+            raise KeyError(f"Batch ID not found: {batch_id}")
+
+    deleted_count = 0
+    freed_bytes = 0
+    errors: list[dict[str, str]] = []
+    now_iso = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+
+    for batch in targets:
+        for entry in batch.get("entries", []):
+            if entry.get("restored") or entry.get("deleted"):
+                continue
+            r_path = Path(entry["review_path"]).resolve()
+            try:
+                r_path.relative_to(target_dir)
+            except ValueError:
+                errors.append(
+                    {"path": str(r_path), "error": "Refused to delete path outside review folder"}
+                )
+                continue
+            try:
+                if r_path.exists() and r_path.is_file():
+                    sz = r_path.stat().st_size
+                    r_path.unlink()
+                    freed_bytes += sz
+                entry["deleted"] = True
+                entry["deleted_at"] = now_iso
+                deleted_count += 1
+            except OSError as exc:
+                errors.append({"path": str(r_path), "error": str(exc)})
+
+    if deleted_count:
+        _save_manifest(manifest_path, manifest)
+
+    return {
+        "review_dir": str(target_dir),
+        "batch_id": batch_id,
+        "deleted_count": deleted_count,
+        "freed_bytes": freed_bytes,
+        "freed_bytes_human": format_bytes(freed_bytes),
         "errors": errors,
     }

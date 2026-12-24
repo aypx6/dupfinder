@@ -738,6 +738,23 @@
       font-size: 11.8px;
     }
 
+    .diff-table {
+      display: grid;
+      grid-template-columns: 1fr auto 1fr;
+      gap: 6px 14px;
+      padding: 12px 14px;
+      background: var(--bg);
+      border: 1px solid var(--line-soft);
+      border-radius: 8px;
+      font-size: 12px;
+      align-items: center;
+    }
+    .diff-label { color: var(--subtle); text-align: center; font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; }
+    .diff-left { text-align: right; color: var(--muted); }
+    .diff-right { text-align: left; color: var(--muted); }
+    .diff-win { color: var(--keep); font-weight: 600; }
+    .kbd-hint { font-size: 11.5px; color: var(--subtle); text-align: center; }
+
     .toast {
       position: fixed;
       top: 18px;
@@ -788,6 +805,19 @@
             <label style="display: flex; align-items: center; gap: 7px; font-size: 12px; color: var(--muted); cursor: pointer;">
               <input type="checkbox" id="recursiveCheck" checked /> Include subfolders
             </label>
+            <label style="display: flex; align-items: center; gap: 7px; font-size: 12px; color: var(--muted); cursor: pointer;">
+              <input type="checkbox" id="incrementalCheck" checked /> Incremental cache
+            </label>
+            <label style="display: flex; align-items: center; gap: 7px; font-size: 12px; color: var(--muted); cursor: pointer;">
+              <input type="checkbox" id="includeVideosCheck" /> Include videos
+            </label>
+            <div class="side-field" id="primaryFolderWrap" style="display: none;">
+              <label>Primary folder (keep priority)</label>
+              <div style="display: flex; gap: 4px;">
+                <input id="primaryFolderInput" class="mono" type="text" placeholder="Optional" />
+                <button class="btn btn-sm" id="btnPickPrimary" type="button">…</button>
+              </div>
+            </div>
           </div>
         </details>
       </div>
@@ -797,7 +827,9 @@
         <div class="side-field">
           <select id="modelSelect" aria-label="DINOv2 variant">
             <option value="dinov2_vits14">ViT-Small/14 · Fast</option>
+            <option value="dinov2_vits14_reg">ViT-Small/14 Reg · Cleaner</option>
             <option value="dinov2_vitb14">ViT-Base/14 · Accurate</option>
+            <option value="dinov2_vitb14_reg">ViT-Base/14 Reg · Best</option>
           </select>
         </div>
         <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 6px;">
@@ -852,6 +884,12 @@
             <input id="thresholdRange" type="range" min="0.50" max="1.00" step="0.01" value="0.90" />
             <span class="thresh-val" id="thresholdVal">0.90</span>
           </label>
+          <select id="keepStrategySelect" style="width: auto; padding: 5px 8px; font-size: 12px;" aria-label="Keep rule" title="Auto-keep ranking strategy">
+            <option value="quality">Keep: Best quality</option>
+            <option value="sharpest">Keep: Sharpest</option>
+            <option value="oldest">Keep: Oldest date</option>
+            <option value="primary_folder">Keep: Primary folder</option>
+          </select>
           <select id="sortSelect" style="width: auto; padding: 5px 8px; font-size: 12px;" aria-label="Sort">
             <option value="reclaim">Most space</option>
             <option value="count">Largest group</option>
@@ -865,7 +903,10 @@
       <div class="progress-strip" id="progressStrip">
         <div class="progress-head">
           <span id="progressText">Working…</span>
-          <button class="btn btn-ghost btn-sm" id="btnToggleLog">Log</button>
+          <div class="row-gap">
+            <button class="btn btn-ghost btn-sm" id="btnCancelJob">Cancel</button>
+            <button class="btn btn-ghost btn-sm" id="btnToggleLog">Log</button>
+          </div>
         </div>
         <div class="progress-bar"><div class="progress-fill" id="progressFill"></div></div>
         <div class="log-output mono" id="progressLog" style="display: none;"></div>
@@ -950,6 +991,8 @@
         <div class="compare-col" id="compareLeft"></div>
         <div class="compare-col" id="compareRight"></div>
       </div>
+      <div id="compareDiff"></div>
+      <div class="kbd-hint">Shortcuts: ← / → switch right photo · Space toggle mark · Esc close</div>
     </div>
   </div>
 
@@ -1016,7 +1059,10 @@
       selected: new Set(),
       batches: [],
       canIndex: false,
+      canScanVideos: false,
+      activeJobId: null,
       jobTimer: null,
+      lightboxItem: null,
       browser: { mode: "dir", extensions: [], current: "", parent: null, home: "", onSelect: null },
       compare: { groupId: null, leftId: null, rightId: null },
       pendingConfirm: null,
@@ -1240,7 +1286,13 @@
 
           const flagText = item.is_recommended_keep
             ? "Keep"
-            : `${Math.round((item.similarity_to_keep || 0) * 100)}%`;
+            : item.media_type === "video"
+              ? `VID · ${Math.round((item.similarity_to_keep || 0) * 100)}%`
+              : `${Math.round((item.similarity_to_keep || 0) * 100)}%`;
+
+          const infoParts = [`${item.width || 0}×${item.height || 0}`, item.size_human || ""];
+          if (item.media_type === "video" && item.duration) infoParts.push(`${item.duration.toFixed(1)}s`);
+          else if (item.sharpness) infoParts.push(`sharp ${Math.round(item.sharpness)}`);
 
           grid.appendChild(h("article", { class: `photo-item ${marked ? "marked" : ""}` }, [
             h("div", { class: "photo-frame", onclick: () => openLightbox(item) }, [
@@ -1250,7 +1302,7 @@
             ]),
             h("div", { class: "photo-caption" }, [
               h("div", { class: "photo-name", text: item.name, title: item.path }),
-              h("div", { class: "photo-info", text: `${item.width || 0}×${item.height || 0} · ${item.size_human || ""}` }),
+              h("div", { class: "photo-info", text: infoParts.filter(Boolean).join(" · ") }),
             ]),
           ]));
         }
@@ -1265,6 +1317,7 @@
       const root = el("quarantineView");
       root.replaceChildren();
 
+      const hasActive = state.batches.some((b) => (b.unrestored_count || 0) > 0);
       root.appendChild(h("div", { class: "ledger-header" }, [
         h("input", {
           id: "qDirInput",
@@ -1276,6 +1329,11 @@
         }),
         h("button", { class: "btn btn-sm", text: "Browse", onclick: () => openBrowser({ title: "Select quarantine folder", startPath: state.reviewDir, onSelect: (p) => { state.reviewDir = p; refreshBatches(); } }) }),
         h("button", { class: "btn btn-sm", text: "Refresh", onclick: refreshBatches }),
+        hasActive ? h("button", {
+          class: "btn btn-danger btn-sm",
+          text: "Empty all",
+          onclick: () => confirmPermanentDelete(null, "all active quarantined files"),
+        }) : null,
       ]));
 
       if (!state.batches.length) {
@@ -1292,12 +1350,16 @@
           actions.push(
             h("button", { class: "btn btn-ghost btn-sm", text: "Preview", onclick: () => runRestore(batch.batch_id, true) }),
             h("button", { class: "btn btn-sm", text: "Restore", onclick: () => runRestore(batch.batch_id, false) }),
+            h("button", { class: "btn btn-danger btn-sm", text: "Delete", onclick: () => confirmPermanentDelete(batch.batch_id, `${batch.unrestored_count} file(s) in ${batch.batch_id}`) }),
           );
         }
-        const statusColor = batch.status === "restored" ? "var(--subtle)" : batch.status === "partial" ? "var(--warn)" : "var(--keep)";
+        const statusColor = (batch.status === "restored" || batch.status === "deleted")
+          ? "var(--subtle)"
+          : batch.status === "partial" ? "var(--warn)" : "var(--keep)";
         const filesList = h("div", { class: "ledger-files" });
         for (const e of batch.entries || []) {
-          filesList.appendChild(h("div", { class: "mono", text: `${e.restored ? "↩ " : ""}${e.original_path}` }));
+          const prefix = e.deleted ? "✕ " : e.restored ? "↩ " : "";
+          filesList.appendChild(h("div", { class: "mono", text: `${prefix}${e.original_path}` }));
         }
         const details = h("details", { class: "quiet" }, [
           h("summary", { text: `${batch.entries.length} file${batch.entries.length === 1 ? "" : "s"}` }),
@@ -1325,8 +1387,10 @@
       if (defs.review_dir) state.reviewDir = defs.review_dir;
 
       const installed = data.installed || {};
-      const allOk = Object.values(installed).every(Boolean);
+      const coreKeys = ["fastapi", "uvicorn", "pydantic", "pillow", "numpy", "torch", "torchvision", "faiss"];
+      const allOk = coreKeys.every((k) => Boolean(installed[k]));
       state.canIndex = Boolean((data.capabilities || {}).can_index);
+      state.canScanVideos = Boolean((data.capabilities || {}).can_scan_videos);
       el("envDot").className = `status-dot ${allOk ? "ready" : "warn"}`;
       el("sideHwLabel").textContent = data.cuda_available ? "CUDA" : "CPU";
 
@@ -1339,12 +1403,14 @@
       const labels = {
         fastapi: "FastAPI", uvicorn: "Uvicorn", pydantic: "Pydantic",
         pillow: "Pillow", numpy: "NumPy", torch: "PyTorch", torchvision: "torchvision", faiss: "FAISS",
+        pillow_heif: "HEIC / AVIF (optional)", video: `Video (${data.video_backend || "opencv/ffmpeg"})`,
       };
       for (const [k, label] of Object.entries(labels)) {
         const ok = Boolean(installed[k]);
+        const isOpt = k === "pillow_heif" || k === "video";
         depsList.appendChild(h("div", { class: "dep-row" }, [
           h("span", { text: label }),
-          h("span", { style: `font-size: 12px; color: ${ok ? "var(--keep)" : "var(--warn)"};`, text: ok ? "Installed" : "Missing" }),
+          h("span", { style: `font-size: 12px; color: ${ok ? "var(--keep)" : isOpt ? "var(--subtle)" : "var(--warn)"};`, text: ok ? "Installed" : isOpt ? "Optional" : "Missing" }),
         ]));
       }
       el("installWrap").style.display = allOk ? "none" : "block";
@@ -1361,9 +1427,17 @@
 
     async function queryDuplicates(indexDir = state.indexDir) {
       const thresh = Number(el("thresholdRange").value);
+      const keepStrategy = el("keepStrategySelect").value;
+      const primaryFolder = el("primaryFolderInput").value.trim() || null;
       const res = await api("/api/find-duplicates", {
         method: "POST",
-        body: JSON.stringify({ index_dir: indexDir, threshold: thresh, top_k: 50 }),
+        body: JSON.stringify({
+          index_dir: indexDir,
+          threshold: thresh,
+          top_k: 50,
+          keep_strategy: keepStrategy,
+          primary_folder: primaryFolder,
+        }),
       });
       state.indexDir = indexDir;
       state.report = res.report;
@@ -1374,8 +1448,10 @@
 
     function pollJob(jobId) {
       if (state.jobTimer) clearTimeout(state.jobTimer);
+      state.activeJobId = jobId;
       const strip = el("progressStrip");
       strip.classList.add("show");
+      el("btnCancelJob").disabled = false;
 
       const tick = async () => {
         try {
@@ -1388,7 +1464,9 @@
             state.jobTimer = setTimeout(tick, 800);
           } else {
             state.jobTimer = null;
+            state.activeJobId = null;
             el("btnScan").disabled = false;
+            el("btnCancelJob").disabled = true;
             if (job.status === "completed" && job.result?.index_dir) {
               el("progressText").textContent = "Index built — querying duplicates…";
               try {
@@ -1397,12 +1475,16 @@
                 toast(err.message, "error");
               }
               strip.classList.remove("show");
+            } else if (job.status === "cancelled") {
+              toast("Scan cancelled", "info");
+              strip.classList.remove("show");
             } else if (job.status === "failed") {
               toast(job.error || "Indexing failed", "error");
             }
           }
         } catch {
           state.jobTimer = null;
+          state.activeJobId = null;
           el("btnScan").disabled = false;
         }
       };
@@ -1419,6 +1501,12 @@
         toast("Install PyTorch, torchvision, FAISS, and NumPy to scan.", "error");
         return;
       }
+      const includeVideos = el("includeVideosCheck").checked;
+      if (includeVideos && !state.canScanVideos) {
+        el("systemModal").classList.add("open");
+        toast("Install opencv-python-headless or ffmpeg for video scanning.", "error");
+        return;
+      }
       el("btnScan").disabled = true;
       try {
         const res = await api("/api/index", {
@@ -1430,6 +1518,8 @@
             index_dir: state.indexDir,
             batch_size: Number(el("batchSizeInput").value) || 32,
             recursive: el("recursiveCheck").checked,
+            incremental: el("incrementalCheck").checked,
+            include_videos: includeVideos,
             exclude_dirs: el("excludeInput").value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean),
           }),
         });
@@ -1438,6 +1528,30 @@
         el("btnScan").disabled = false;
         toast(err.message, "error");
       }
+    }
+
+    function confirmPermanentDelete(batchId, label) {
+      showPreview({
+        title: "Permanently delete?",
+        summary: `This cannot be undone. Permanently delete ${label} from ${state.reviewDir}?`,
+        rows: [],
+        confirmText: "Delete forever",
+        danger: true,
+        onConfirm: async () => {
+          try {
+            const res = await api("/api/review/delete", {
+              method: "POST",
+              body: JSON.stringify({ review_dir: state.reviewDir, batch_id: batchId, confirm: true }),
+            });
+            state.batches = res.batches || [];
+            renderQuarantine();
+            toast(`Deleted ${res.delete.deleted_count} file(s) (${res.delete.freed_bytes_human})`, "ok");
+          } catch (err) {
+            toast(err.message, "error");
+          }
+        },
+      });
+      el("previewConfirm").disabled = false;
     }
 
     async function refreshBatches() {
@@ -1565,9 +1679,11 @@
     }
 
     function openLightbox(item) {
+      state.lightboxItem = item;
       el("lightboxTitle").textContent = item.name;
       el("lightboxImg").src = `/api/image?id=${encodeURIComponent(item.id)}&thumb=0`;
-      el("lightboxMeta").textContent = `${item.path}  ·  ${item.width}×${item.height}  ·  ${item.size_human}`;
+      const extra = item.sharpness ? `  ·  sharp ${Math.round(item.sharpness)}` : "";
+      el("lightboxMeta").textContent = `${item.path}  ·  ${item.width}×${item.height}  ·  ${item.size_human}${extra}`;
       el("lightboxModal").classList.add("open");
     }
 
@@ -1607,12 +1723,41 @@
       ]));
     }
 
+    function renderDiffTable(box, left, right) {
+      box.replaceChildren();
+      const lPx = (left.width || 0) * (left.height || 0);
+      const rPx = (right.width || 0) * (right.height || 0);
+      const lSharp = Number(left.sharpness || 0);
+      const rSharp = Number(right.sharpness || 0);
+      const lSize = Number(left.size || 0);
+      const rSize = Number(right.size || 0);
+      const lDate = String(left.captured_at || left.modified || "");
+      const rDate = String(right.captured_at || right.modified || "");
+
+      const rows = [
+        ["Resolution", `${left.width || 0}×${left.height || 0}`, `${right.width || 0}×${right.height || 0}`, lPx > rPx, rPx > lPx],
+        ["Sharpness", lSharp ? lSharp.toFixed(0) : "—", rSharp ? rSharp.toFixed(0) : "—", lSharp > rSharp, rSharp > lSharp],
+        ["Size", left.size_human || "—", right.size_human || "—", lSize > rSize, rSize > lSize],
+        ["Captured", lDate ? lDate.slice(0, 10) : "—", rDate ? rDate.slice(0, 10) : "—", Boolean(lDate && rDate && lDate < rDate), Boolean(lDate && rDate && rDate < lDate)],
+      ];
+      const grid = h("div", { class: "diff-table" });
+      for (const [label, lv, rv, lw, rw] of rows) {
+        grid.appendChild(h("div", { class: `diff-left ${lw ? "diff-win" : ""}`, text: lv }));
+        grid.appendChild(h("div", { class: "diff-label", text: label }));
+        grid.appendChild(h("div", { class: `diff-right ${rw ? "diff-win" : ""}`, text: rv }));
+      }
+      box.appendChild(grid);
+    }
+
     function renderCompare() {
       const grp = state.report?.groups?.find((g) => g.group_id === state.compare.groupId);
       if (!grp) return;
+      const leftItem = grp.items.find((i) => i.id === state.compare.leftId) || grp.items[0];
+      const rightItem = grp.items.find((i) => i.id === state.compare.rightId) || grp.items[1] || grp.items[0];
       el("compareTitle").textContent = grp.group_id.replace("grp_", "Group ");
-      renderCompareCol(el("compareLeft"), grp, state.compare.leftId, "left");
-      renderCompareCol(el("compareRight"), grp, state.compare.rightId, "right");
+      renderCompareCol(el("compareLeft"), grp, leftItem.id, "left");
+      renderCompareCol(el("compareRight"), grp, rightItem.id, "right");
+      renderDiffTable(el("compareDiff"), leftItem, rightItem);
     }
 
     function openCompare(grp) {
@@ -1664,7 +1809,69 @@
     document.querySelectorAll("[data-close]").forEach((b) => b.addEventListener("click", () => el(b.dataset.close).classList.remove("open")));
     document.querySelectorAll(".backdrop").forEach((m) => m.addEventListener("click", (e) => { if (e.target === m) m.classList.remove("open"); }));
     window.addEventListener("keydown", (e) => {
-      if (e.key === "Escape") document.querySelectorAll(".backdrop.open").forEach((m) => m.classList.remove("open"));
+      if (e.key === "Escape") {
+        document.querySelectorAll(".backdrop.open").forEach((m) => m.classList.remove("open"));
+        return;
+      }
+      const tag = (e.target && e.target.tagName) ? e.target.tagName.toLowerCase() : "";
+      if (tag === "input" || tag === "textarea" || tag === "select") return;
+
+      const compareOpen = el("compareModal").classList.contains("open");
+      if (compareOpen) {
+        const grp = state.report?.groups?.find((g) => g.group_id === state.compare.groupId);
+        if (!grp) return;
+        const idx = grp.items.findIndex((i) => i.id === state.compare.rightId);
+        if (e.key === "ArrowRight") {
+          state.compare.rightId = grp.items[(idx + 1) % grp.items.length].id;
+          renderCompare();
+        } else if (e.key === "ArrowLeft") {
+          state.compare.rightId = grp.items[(idx - 1 + grp.items.length) % grp.items.length].id;
+          renderCompare();
+        } else if (e.key === " ") {
+          e.preventDefault();
+          const rid = state.compare.rightId;
+          if (state.selected.has(rid)) state.selected.delete(rid);
+          else state.selected.add(rid);
+          renderCompare();
+          renderDuplicates();
+        }
+        return;
+      }
+      if (e.key.toLowerCase() === "c" && state.view === "duplicates" && state.report?.groups?.length) {
+        openCompare(state.report.groups[0]);
+      } else if (e.key.toLowerCase() === "z" && state.view === "duplicates" && state.report?.groups?.length) {
+        openLightbox(state.report.groups[0].items[0]);
+      }
+    });
+
+    el("btnCancelJob").addEventListener("click", async () => {
+      if (!state.activeJobId) return;
+      try {
+        await api(`/api/jobs/${encodeURIComponent(state.activeJobId)}/cancel`, { method: "POST", body: "{}" });
+        el("btnCancelJob").disabled = true;
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+
+    el("keepStrategySelect").addEventListener("change", () => {
+      const strat = el("keepStrategySelect").value;
+      el("primaryFolderWrap").style.display = strat === "primary_folder" ? "flex" : "none";
+      if (state.indexDir && state.report) {
+        queryDuplicates(state.indexDir).catch((e) => toast(e.message, "error"));
+      }
+    });
+
+    el("btnPickPrimary").addEventListener("click", () => {
+      openBrowser({
+        title: "Select primary folder to prefer",
+        onSelect: (p) => {
+          el("primaryFolderInput").value = p;
+          if (state.indexDir && state.report) {
+            queryDuplicates(state.indexDir).catch((e) => toast(e.message, "error"));
+          }
+        },
+      });
     });
 
     el("btnAddFolderBrowse").addEventListener("click", () => openBrowser({ title: "Add folder to scan", onSelect: addFolder }));

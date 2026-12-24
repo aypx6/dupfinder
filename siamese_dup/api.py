@@ -1,4 +1,4 @@
-"""FastAPI backend for pretrained DINOv2 + FAISS duplicate image detection.
+"""FastAPI backend for pretrained DINOv2 + FAISS duplicate image & video detection.
 
 Launch via:
     python3 -m siamese_dup serve
@@ -32,14 +32,18 @@ from . import __version__
 from .config import (
     DEFAULT_DINOV2_MODEL,
     DEFAULT_IMAGE_SIZE,
+    DEFAULT_KEEP_STRATEGY,
     DEFAULT_THRESHOLD,
     DINOV2_MODEL_INFO,
+    KEEP_STRATEGIES,
     REQUIRED_PYTHON_STR,
     SUPPORTED_EXTENSIONS,
     VALID_IMAGE_SIZES,
+    VIDEO_EXTENSIONS,
     format_bytes,
 )
-from .review import list_review_batches, move_to_review, restore_batch
+from .dinov2 import ScanCancelledError, has_heif_support, register_heif_support
+from .review import delete_review_files, list_review_batches, move_to_review, restore_batch
 from .schemas import (
     BrowseRequest,
     FindDuplicatesRequest,
@@ -47,9 +51,11 @@ from .schemas import (
     IndexRequest,
     LoadReportRequest,
     ReviewBatchesRequest,
+    ReviewDeleteRequest,
     ReviewMoveRequest,
     ReviewRestoreRequest,
 )
+from .video import detect_video_backend, extract_video_thumbnail
 
 STATIC_DIR = Path(__file__).parent / "static"
 INDEX_HTML_PATH = STATIC_DIR / "index.html"
@@ -73,6 +79,10 @@ def detect_capabilities() -> dict[str, Any]:
     installed: dict[str, bool] = {
         label: importlib.util.find_spec(mod) is not None for label, mod in checks.items()
     }
+    heif_ok = has_heif_support()
+    video_backend = detect_video_backend()
+    installed["pillow_heif"] = heif_ok
+    installed["video"] = video_backend is not None
 
     cuda_available = False
     cuda_device_name = ""
@@ -92,6 +102,8 @@ def detect_capabilities() -> dict[str, Any]:
     return {
         "required_python": REQUIRED_PYTHON_STR,
         "installed": installed,
+        "video_backend": video_backend,
+        "heif_support": heif_ok,
         "cuda_available": cuda_available,
         "cuda_device_name": cuda_device_name,
         "cpu_count": os.cpu_count() or 1,
@@ -102,13 +114,16 @@ def detect_capabilities() -> dict[str, Any]:
         "image_sizes": list(VALID_IMAGE_SIZES),
         "default_image_size": DEFAULT_IMAGE_SIZE,
         "default_threshold": DEFAULT_THRESHOLD,
+        "keep_strategies": list(KEEP_STRATEGIES),
+        "default_keep_strategy": DEFAULT_KEEP_STRATEGY,
         "capabilities": {
             "can_index": can_index,
             "can_search": can_search,
+            "can_scan_videos": can_index and video_backend is not None,
         },
         "install_command": (
             "python3 -m venv .venv && source .venv/bin/activate && "
-            "pip install --upgrade pip && pip install -r requirements.txt && pip install -e ."
+            "pip install --upgrade pip && pip install -r requirements.txt && pip install -e '.[media]'"
         ),
     }
 
@@ -132,9 +147,9 @@ class AppState:
         self.path_to_id: dict[str, str] = {}
         self._thumb_cache: OrderedDict[str, tuple[bytes, str]] = OrderedDict()
         self.jobs: dict[str, dict[str, Any]] = {}
+        self.cancel_events: dict[str, threading.Event] = {}
 
     def assign_ids(self, report: dict[str, Any]) -> dict[str, Any]:
-        """Attach opaque `file_id` tokens to every item in a cluster report."""
         new_file_index: dict[str, Path] = {}
         new_path_to_id: dict[str, str] = {}
         counter = 0
@@ -176,7 +191,6 @@ class AppState:
                 self._thumb_cache.popitem(last=False)
 
     def apply_moved_paths(self, moved_paths: set[str]) -> dict[str, Any] | None:
-        """Remove moved files from the active cluster report and recompute summary stats."""
         with self.lock:
             if self.active_report is None or not moved_paths:
                 return self.active_report
@@ -228,15 +242,16 @@ class AppState:
             self._thumb_cache.clear()
             return self.active_report
 
-    def create_job(self, kind: str, title: str, meta: dict[str, Any] | None = None) -> dict[str, Any]:
+    def create_job(self, kind: str, title: str, meta: dict[str, Any] | None = None) -> tuple[dict[str, Any], threading.Event]:
         job_id = f"{kind}_{uuid.uuid4().hex[:8]}"
+        cancel_event = threading.Event()
         job: dict[str, Any] = {
             "id": job_id,
             "kind": kind,
             "title": title,
             "status": "running",
             "progress": 0.0,
-            "progress_text": "Loading DINOv2 model…",
+            "progress_text": "Starting…",
             "created_at": datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds"),
             "finished_at": None,
             "elapsed_seconds": 0.0,
@@ -248,10 +263,23 @@ class AppState:
         }
         with self.lock:
             self.jobs[job_id] = job
+            self.cancel_events[job_id] = cancel_event
             if len(self.jobs) > 25:
                 oldest = next(iter(self.jobs))
                 self.jobs.pop(oldest, None)
-        return job
+                self.cancel_events.pop(oldest, None)
+        return job, cancel_event
+
+    def cancel_job(self, job_id: str) -> dict[str, Any] | None:
+        with self.lock:
+            job = self.jobs.get(job_id)
+            ev = self.cancel_events.get(job_id)
+            if not job:
+                return None
+            if ev is not None and job["status"] == "running":
+                ev.set()
+                job["progress_text"] = "Cancelling…"
+            return {k: v for k, v in job.items() if not k.startswith("_")}
 
     def append_job_log(self, job_id: str, line: str) -> None:
         with self.lock:
@@ -285,6 +313,14 @@ class AppState:
 
 
 def _render_thumbnail(path: Path) -> tuple[bytes, str]:
+    if path.suffix.lower() in VIDEO_EXTENSIONS:
+        frame = extract_video_thumbnail(path)
+        frame.thumbnail(THUMB_MAX_SIZE, Image.Resampling.LANCZOS)
+        buf = io.BytesIO()
+        frame.save(buf, format="JPEG", quality=84, optimize=True)
+        return buf.getvalue(), "image/jpeg"
+
+    register_heif_support()
     with Image.open(path) as img:
         img = ImageOps.exif_transpose(img)
         if getattr(img, "is_animated", False):
@@ -331,7 +367,7 @@ def create_app(
         version=__version__,
         description=(
             "FastAPI backend powered by Meta AI's pretrained DINOv2 ViT encoder and "
-            "FAISS IndexFlatIP for exact and near-duplicate image detection."
+            "FAISS IndexFlatIP for exact and near-duplicate image/video detection."
         ),
     )
     fastapi_app.state.dup = state
@@ -352,10 +388,10 @@ def create_app(
         return _error_response(str(exc.detail), exc.status_code)
 
     def require_csrf(
-        x_siamesedup_token: str | None = Header(default=None, alias="X-DupFinder-Token"),
+        x_dupfinder_token: str | None = Header(default=None, alias="X-DupFinder-Token"),
     ) -> None:
-        if not x_siamesedup_token or not secrets.compare_digest(
-            x_siamesedup_token, state.csrf_token
+        if not x_dupfinder_token or not secrets.compare_digest(
+            x_dupfinder_token, state.csrf_token
         ):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
@@ -413,26 +449,36 @@ def create_app(
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found")
         return job
 
+    @fastapi_app.post(
+        "/api/jobs/{job_id}/cancel", tags=["Jobs"], dependencies=[Depends(require_csrf)]
+    )
+    def cancel_job(job_id: str) -> dict[str, Any]:
+        job = state.cancel_job(job_id)
+        if job is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found")
+        return job
+
     @fastapi_app.get("/api/image", tags=["Images"])
     def get_image(
-        id: str = Query(..., min_length=1, description="Opaque image ID from active report."),
+        id: str = Query(..., min_length=1, description="Opaque media ID from active report."),
         thumb: int = Query(default=1, ge=0, le=1),
     ) -> Response:
         img_path = state.get_image_path(id)
         if img_path is None or not img_path.exists():
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Image not found")
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Media not found")
 
-        if thumb == 1:
+        is_video = img_path.suffix.lower() in VIDEO_EXTENSIONS
+        if thumb == 1 or is_video:
             cached = state.get_cached_thumb(id)
             if cached is not None:
                 data, ctype = cached
             else:
                 try:
                     data, ctype = _render_thumbnail(img_path)
-                except (UnidentifiedImageError, OSError, ValueError):
+                except Exception:
                     raise HTTPException(
                         status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                        detail="Could not render thumbnail",
+                        detail="Could not render preview",
                     ) from None
                 state.put_cached_thumb(id, data, ctype)
         else:
@@ -475,7 +521,7 @@ def create_app(
                         directories.append({"name": entry.name, "path": str(entry)})
                     elif entry.is_file():
                         ext = entry.suffix.lower()
-                        if ext in SUPPORTED_EXTENSIONS:
+                        if ext in SUPPORTED_EXTENSIONS or ext in VIDEO_EXTENSIONS:
                             direct_image_count += 1
                         if req.mode == "file" and (not allowed_exts or ext in allowed_exts):
                             files.append(
@@ -524,6 +570,11 @@ def create_app(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="PyTorch, torchvision, FAISS, and NumPy are required for DINOv2 indexing.",
             )
+        if req.include_videos and not caps["can_scan_videos"]:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Video scanning requires `opencv-python-headless` or `ffmpeg` installed.",
+            )
 
         index_dir = (req.index_dir or state.default_index_dir).strip()
         exclude_dirs = [d.strip() for d in req.exclude_dirs if d.strip()]
@@ -532,7 +583,7 @@ def create_app(
         with state.lock:
             state.default_index_dir = index_dir
 
-        job = state.create_job(
+        job, cancel_event = state.create_job(
             "index",
             f"Index {len(folders)} folder(s) with {req.model_name}",
             meta={"index_dir": index_dir, "folders": folders, "model_name": req.model_name},
@@ -540,12 +591,12 @@ def create_app(
         job_id = job["id"]
 
         def _worker() -> None:
-            def _progress(done: int, total: int) -> None:
+            def _progress(done: int, total: int, message: str = "") -> None:
                 frac = (done / total) if total > 0 else 0.0
                 state.update_job(
                     job_id,
                     progress=round(frac, 4),
-                    progress_text=f"Encoding with {req.model_name}: {done}/{total}",
+                    progress_text=message or f"Encoding {done}/{total}",
                 )
 
             try:
@@ -553,7 +604,7 @@ def create_app(
 
                 state.append_job_log(
                     job_id,
-                    f"Loading pretrained {req.model_name} (image_size={req.image_size})…",
+                    f"Starting {req.model_name} (size={req.image_size}, incremental={req.incremental}, videos={req.include_videos})…",
                 )
                 summary = build_and_save_faiss_index(
                     folders=folders,
@@ -562,22 +613,39 @@ def create_app(
                     image_size=req.image_size,
                     batch_size=req.batch_size,
                     recursive=req.recursive,
+                    include_videos=req.include_videos,
+                    video_frames=req.video_frames,
+                    incremental=req.incremental,
                     exclude_dirs=exclude_dirs,
                     device=req.device,
                     on_progress=_progress,
+                    cancel_event=cancel_event,
                 )
+                st = summary.get("stats", {})
                 state.append_job_log(
                     job_id,
-                    f"Indexed {summary['count']} images -> {summary['embed_dim']}-d FAISS "
-                    f"IndexFlatIP in {summary['elapsed_seconds']:.2f}s "
-                    f"(skipped {summary['error_count']})",
+                    f"Indexed {summary['count']} items -> {summary['embed_dim']}-d FAISS "
+                    f"in {summary['elapsed_seconds']:.2f}s "
+                    f"(reused={st.get('reused_from_cache', 0)}, "
+                    f"exact-skipped={st.get('exact_dedup_skipped', 0)}, "
+                    f"encoded={st.get('newly_encoded', 0)}, "
+                    f"skipped={summary['error_count']})",
                 )
                 state.update_job(
                     job_id,
                     status="completed",
                     progress=1.0,
-                    progress_text="FAISS index ready!",
+                    progress_text="FAISS index ready",
                     result=summary,
+                    finished_at=datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds"),
+                )
+            except ScanCancelledError as exc:
+                state.append_job_log(job_id, str(exc))
+                state.update_job(
+                    job_id,
+                    status="cancelled",
+                    progress_text="Cancelled",
+                    error=str(exc),
                     finished_at=datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds"),
                 )
             except Exception as exc:
@@ -607,7 +675,13 @@ def create_app(
         try:
             from .indexer import find_duplicate_clusters
 
-            report = find_duplicate_clusters(index_dir, threshold=req.threshold, top_k=req.top_k)
+            report = find_duplicate_clusters(
+                index_dir,
+                threshold=req.threshold,
+                top_k=req.top_k,
+                keep_strategy=req.keep_strategy,
+                primary_folder=req.primary_folder,
+            )
         except Exception as exc:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from None
 
@@ -660,7 +734,7 @@ def create_app(
                         status_code=status.HTTP_400_BAD_REQUEST,
                         detail=(
                             f"Safety check: group {grp.get('group_id')} would have no remaining copies. "
-                            "Keep at least one image in every group."
+                            "Keep at least one item in every group."
                         ),
                     )
             paths = [state.file_index[fid] for fid in selected_set if fid in state.file_index]
@@ -723,6 +797,32 @@ def create_app(
             batches = []
         return {"restore": outcome, "batches": batches}
 
+    @fastapi_app.post(
+        "/api/review/delete", tags=["Review"], dependencies=[Depends(require_csrf)]
+    )
+    def review_delete(req: ReviewDeleteRequest) -> dict[str, Any]:
+        if not req.confirm:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Explicit confirm=true is required to permanently delete quarantined files.",
+            )
+        review_dir = (req.review_dir or state.default_review_dir).strip()
+        if not review_dir:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Specify a review folder path.",
+            )
+        try:
+            outcome = delete_review_files(review_dir, batch_id=req.batch_id)
+        except (FileNotFoundError, KeyError) as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from None
+
+        try:
+            batches = list_review_batches(review_dir)
+        except Exception:
+            batches = []
+        return {"delete": outcome, "batches": batches}
+
     return fastapi_app
 
 
@@ -758,5 +858,4 @@ def run_server(
         uvicorn.run(fastapi_app, host=host, port=port)
 
 
-# Module-level ASGI app for `uvicorn siamese_dup.api:app`
 app = create_app()

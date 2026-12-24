@@ -51,8 +51,15 @@ VIDEO_EXTENSIONS: frozenset[str] = frozenset(
 
 SUPPORTED_EXTENSIONS: frozenset[str] = IMAGE_EXTENSIONS | HEIF_EXTENSIONS
 
-KEEP_STRATEGIES: tuple[str, ...] = ("shortest_path", "oldest", "primary_folder")
+KEEP_STRATEGIES: tuple[str, ...] = (
+    "shortest_path",
+    "oldest",
+    "primary_folder",
+    "smallest_size",
+    "most_metadata",
+)
 DEFAULT_KEEP_STRATEGY: str = "shortest_path"
+DEFAULT_MAX_HAMMING: int = 6
 
 _HEIF_REGISTERED = False
 

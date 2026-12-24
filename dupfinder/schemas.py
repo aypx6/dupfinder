@@ -6,7 +6,15 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-from .config import DEFAULT_KEEP_STRATEGY
+from .config import DEFAULT_KEEP_STRATEGY, DEFAULT_MAX_HAMMING
+
+KeepStrategyLiteral = Literal[
+    "shortest_path",
+    "oldest",
+    "primary_folder",
+    "smallest_size",
+    "most_metadata",
+]
 
 
 class BrowseRequest(BaseModel):
@@ -21,13 +29,16 @@ class ScanRequest(BaseModel):
     recursive: bool = True
     include_videos: bool = True
     match_pixels: bool = True
+    include_similar: bool = False
+    max_hamming: int = Field(default=DEFAULT_MAX_HAMMING, ge=0, le=20)
+    use_cache: bool = True
     exclude_dirs: list[str] = Field(default_factory=list)
-    keep_strategy: Literal["shortest_path", "oldest", "primary_folder"] = DEFAULT_KEEP_STRATEGY
+    keep_strategy: KeepStrategyLiteral = DEFAULT_KEEP_STRATEGY
     primary_folder: str | None = None
 
 
 class RerankRequest(BaseModel):
-    keep_strategy: Literal["shortest_path", "oldest", "primary_folder"] = DEFAULT_KEEP_STRATEGY
+    keep_strategy: KeepStrategyLiteral = DEFAULT_KEEP_STRATEGY
     primary_folder: str | None = None
 
 

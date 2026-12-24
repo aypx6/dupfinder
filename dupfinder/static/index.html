@@ -1089,7 +1089,10 @@
     <div class="progress-banner" id="progressBanner">
       <div class="progress-top">
         <span id="progressText">Scanning folders…</span>
-        <button class="btn btn-sm" id="btnCancelJob" type="button">Cancel</button>
+        <div class="row" style="gap: 10px;">
+          <span id="progressMeta" class="mono" style="font-size: 12px; color: var(--muted);"></span>
+          <button class="btn btn-sm" id="btnCancelJob" type="button">Cancel</button>
+        </div>
       </div>
       <div class="progress-track"><div class="progress-fill" id="progressFill"></div></div>
     </div>
@@ -1120,6 +1123,7 @@
             <label class="switch-pill"><input type="checkbox" id="recursiveCheck" checked /> Include subfolders</label>
             <label class="switch-pill"><input type="checkbox" id="includeVideosCheck" checked /> Include videos</label>
             <label class="switch-pill"><input type="checkbox" id="matchPixelsCheck" checked /> Check exact pixels</label>
+            <label class="switch-pill" title="Opt-in: uses perceptual pHash/dHash to catch resized or compressed near-duplicates (may have false positives)"><input type="checkbox" id="includeSimilarCheck" /> Find similar (opt-in)</label>
             <button class="btn btn-ghost btn-sm" id="btnToggleAdv" type="button">Advanced</button>
           </div>
 
@@ -1143,6 +1147,13 @@
               <input id="primaryFolderInput" class="mono" type="text" placeholder="Optional" />
               <button class="btn btn-sm" id="btnPickPrimary" type="button">Browse</button>
             </div>
+          </div>
+          <div class="field">
+            <label><input type="checkbox" id="useCacheCheck" checked style="vertical-align: middle; margin-right: 6px;" /> Use persistent SQLite scan cache (faster repeat scans)</label>
+          </div>
+          <div class="field" id="hammingField" style="display: none;">
+            <label for="maxHammingInput">Similar-mode max Hamming distance: <span id="maxHammingVal" class="mono">6</span>/64 bits (lower = stricter)</label>
+            <input id="maxHammingInput" type="range" min="0" max="16" step="1" value="6" />
           </div>
         </div>
       </div>
@@ -1291,6 +1302,7 @@
       reviewDir: "artifacts/review_duplicates",
       report: null,
       filter: "all",
+      folderDiff: "all",
       sort: "reclaim",
       keepStrategy: "shortest_path",
       selected: new Set(),
@@ -1445,9 +1457,42 @@
     function selectedStats() {
       let count = 0, bytes = 0;
       for (const g of state.report?.groups || []) {
-        for (const i of g.items || []) if (state.selected.has(i.id)) { count += 1; bytes += Number(i.size || 0); }
+        const items = g.items || [];
+        const keptInodes = new Set();
+        for (const i of items) if (!state.selected.has(i.id) && i.hardlink_id) keptInodes.add(i.hardlink_id);
+        const freedInodes = new Set(keptInodes);
+        for (const i of items) {
+          if (!state.selected.has(i.id)) continue;
+          count += 1;
+          if (i.hardlink_id && freedInodes.has(i.hardlink_id)) continue;
+          bytes += Number(i.size || 0);
+          if (i.hardlink_id) freedInodes.add(i.hardlink_id);
+        }
       }
       return { count, bytes };
+    }
+
+    function isUnderFolder(filePath, folderPath) {
+      if (!folderPath) return false;
+      const fp = String(filePath || "").replace(/\\/g, "/");
+      const base = String(folderPath || "").replace(/\\/g, "/").replace(/\/+$/, "");
+      return fp === base || fp.startsWith(base + "/");
+    }
+
+    function markDupesInFolder(folderPath) {
+      let marked = 0;
+      for (const g of state.report?.groups || []) {
+        const items = g.items || [];
+        const inFolder = items.filter((i) => isUnderFolder(i.path, folderPath));
+        const outside = items.filter((i) => !isUnderFolder(i.path, folderPath));
+        if (!inFolder.length || !outside.length) continue;
+        for (const i of items) {
+          if (isUnderFolder(i.path, folderPath)) { state.selected.add(i.id); marked += 1; }
+          else state.selected.delete(i.id);
+        }
+      }
+      renderResults();
+      toast(marked ? `Marked ${marked} file(s) inside selected folder for quarantine` : "No cross-folder duplicates inside that folder", marked ? "ok" : "");
     }
 
     function renderResults() {
@@ -1466,32 +1511,33 @@
       }
 
       const s = state.report.summary || {};
+      const cacheNote = s.cache_hits ? ` · ${s.cache_hits} cached` : "";
       root.appendChild(h("div", { class: "kpi-grid" }, [
         h("div", { class: "kpi-card" }, [
-          h("div", { class: "kpi-label", text: "Exact Groups" }),
+          h("div", { class: "kpi-label", text: s.similar_groups ? "Duplicate Groups" : "Exact Groups" }),
           h("div", { class: "kpi-value", text: String(s.total_groups || 0) }),
-          h("div", { class: "kpi-sub", text: `${s.image_groups || 0} image · ${s.video_groups || 0} video${s.pixel_groups ? ` · ${s.pixel_groups} pixel` : ""}` }),
+          h("div", { class: "kpi-sub", text: `${s.image_groups || 0} image · ${s.video_groups || 0} video${s.pixel_groups ? ` · ${s.pixel_groups} pixel` : ""}${s.similar_groups ? ` · ${s.similar_groups} similar` : ""}` }),
         ]),
         h("div", { class: "kpi-card" }, [
           h("div", { class: "kpi-label", text: "Extra Copies" }),
           h("div", { class: "kpi-value", text: String(s.redundant_files || 0) }),
-          h("div", { class: "kpi-sub", text: "Safe to quarantine" }),
+          h("div", { class: "kpi-sub", text: s.hardlink_groups ? `${s.hardlink_groups} hardlink group(s)` : "Safe to quarantine" }),
         ]),
         h("div", { class: "kpi-card" }, [
           h("div", { class: "kpi-label", text: "Reclaimable Space" }),
           h("div", { class: "kpi-value accent", text: s.reclaimable_human || "0 B" }),
-          h("div", { class: "kpi-sub", text: s.match_pixels === false ? "SHA-256 bytes verified" : "Bytes & pixels verified" }),
+          h("div", { class: "kpi-sub", text: s.similar_groups ? "Exact + opt-in similar" : (s.match_pixels === false ? "SHA-256 bytes verified" : "Bytes & pixels verified") }),
         ]),
         h("div", { class: "kpi-card" }, [
           h("div", { class: "kpi-label", text: "Files Scanned" }),
           h("div", { class: "kpi-value", text: String(s.total_scanned || 0) }),
-          h("div", { class: "kpi-sub", text: `${Number(s.elapsed_seconds || 0).toFixed(2)}s elapsed` }),
+          h("div", { class: "kpi-sub", text: `${Number(s.elapsed_seconds || 0).toFixed(2)}s elapsed${cacheNote}` }),
         ]),
       ]));
 
-      const filterSeg = h("div", { class: "seg" }, [
-        ["all", "All"], ["image", "Images"], ["video", "Videos"],
-      ].map(([val, label]) => h("button", {
+      const filterItems = [["all", "All"], ["image", "Images"], ["video", "Videos"]];
+      if ((s.similar_groups || 0) > 0) filterItems.push(["similar", "Similar"]);
+      const filterSeg = h("div", { class: "seg" }, filterItems.map(([val, label]) => h("button", {
         class: `seg-btn ${state.filter === val ? "active" : ""}`,
         type: "button",
         text: label,
@@ -1504,6 +1550,8 @@
       }, [
         h("option", { value: "shortest_path", text: "Keep: Shortest path" }),
         h("option", { value: "oldest", text: "Keep: Oldest date" }),
+        h("option", { value: "smallest_size", text: "Keep: Smallest file" }),
+        h("option", { value: "most_metadata", text: "Keep: Most metadata" }),
         h("option", { value: "primary_folder", text: "Keep: Primary folder" }),
       ]);
       keepSel.value = state.keepStrategy;
@@ -1529,25 +1577,64 @@
         ]),
       ]));
 
+      const scannedFolders = Array.isArray(s.folders) ? s.folders : [];
+      if (scannedFolders.length >= 2) {
+        const diffSel = h("select", {
+          "aria-label": "Folder diff filter",
+          onchange: (e) => { state.folderDiff = e.target.value; renderResults(); },
+        }, [
+          h("option", { value: "all", text: "Folders: All groups" }),
+          h("option", { value: "cross", text: "Folders: Cross-folder only" }),
+          ...scannedFolders.map((f) => h("option", { value: `in:${f}`, text: `In: ${f.split(/[\\/]/).filter(Boolean).pop() || f}` })),
+        ]);
+        diffSel.value = state.folderDiff;
+        const activeFolder = state.folderDiff.startsWith("in:") ? state.folderDiff.slice(3) : null;
+        root.appendChild(h("div", { class: "row", style: "margin-bottom: 12px; justify-content: space-between;" }, [
+          h("div", { class: "row" }, [
+            diffSel,
+            h("span", { style: "font-size: 12px; color: var(--muted);", text: "Compare folders side-by-side to isolate backup duplicates." }),
+          ]),
+          activeFolder ? h("button", {
+            class: "btn btn-sm",
+            type: "button",
+            text: `Mark dupes in ${activeFolder.split(/[\\/]/).filter(Boolean).pop() || "folder"}`,
+            onclick: () => markDupesInFolder(activeFolder),
+          }) : null,
+        ]));
+      }
+
       let groups = (state.report.groups || []).slice();
       if (state.filter === "image") groups = groups.filter((g) => g.media_type !== "video");
       else if (state.filter === "video") groups = groups.filter((g) => g.media_type === "video");
+      else if (state.filter === "similar") groups = groups.filter((g) => g.match_type === "similar_phash" || g.match_type === "similar_video");
+
+      if (scannedFolders.length >= 2 && state.folderDiff === "cross") {
+        groups = groups.filter((g) => {
+          const hit = new Set();
+          for (const i of g.items || []) for (const f of scannedFolders) if (isUnderFolder(i.path, f)) hit.add(f);
+          return hit.size >= 2;
+        });
+      } else if (scannedFolders.length >= 2 && state.folderDiff.startsWith("in:")) {
+        const target = state.folderDiff.slice(3);
+        groups = groups.filter((g) => (g.items || []).some((i) => isUnderFolder(i.path, target)));
+      }
+
       if (state.sort === "reclaim") groups.sort((a, b) => (b.reclaimable_bytes || 0) - (a.reclaimable_bytes || 0));
       else if (state.sort === "count") groups.sort((a, b) => (b.count || 0) - (a.count || 0));
       else groups.sort((a, b) => (b.file_size || 0) - (a.file_size || 0));
 
       if (!groups.length) {
         root.appendChild(h("div", { class: "empty-box" }, [
-          h("h3", { text: "All clean — no exact duplicates found" }),
-          h("p", { text: `Every scanned file (${s.total_scanned || 0}) is unique.` }),
+          h("h3", { text: state.report.groups?.length ? "No groups match this filter" : "All clean — no duplicates found" }),
+          h("p", { text: state.report.groups?.length ? "Try switching the media or folder filter." : `Every scanned file (${s.total_scanned || 0}) is unique.` }),
         ]));
         return;
       }
 
-      if (s.match_pixels !== false && s.include_videos !== false && !s.video_pixel_backend) {
+      if ((s.match_pixels !== false || s.include_similar) && s.include_videos !== false && !s.video_pixel_backend) {
         root.appendChild(h("div", {
           style: "margin-bottom: 14px; padding: 10px 14px; border-radius: 10px; border: 1px solid var(--border); background: var(--bg-elev); color: var(--muted); font-size: 12.5px;",
-          text: "Videos are matched by exact file bytes regardless of title. To also compare decoded video frames across re-muxed containers, install ffmpeg or opencv-python-headless.",
+          text: "Videos are matched by exact file bytes regardless of title. To also compare decoded video frames or keyframes, install ffmpeg or opencv-python-headless.",
         }));
       }
 
@@ -1555,10 +1642,13 @@
       for (const grp of groups) {
         const isVideo = grp.media_type === "video";
         const isPixelMatch = grp.match_type === "exact_pixels";
-        const badgeText = isVideo
-          ? (isPixelMatch ? "Exact Frames" : "Exact Video")
-          : (isPixelMatch ? "Exact Pixels" : "Exact Copy");
-        const badgeCls = isVideo ? "tag-video" : (isPixelMatch ? "tag-warn" : "tag-exact");
+        const isSimilar = grp.match_type === "similar_phash" || grp.match_type === "similar_video";
+        const badgeText = isSimilar
+          ? `${isVideo ? "Similar Video" : "Similar"} ~${Math.round(grp.similarity || 0)}%`
+          : isVideo
+            ? (isPixelMatch ? "Exact Frames" : "Exact Video")
+            : (isPixelMatch ? "Exact Pixels" : "Exact Copy");
+        const badgeCls = isSimilar ? "tag-warn" : (isVideo ? "tag-video" : (isPixelMatch ? "tag-warn" : "tag-exact"));
         const sizeLabel = grp.same_file_size === false
           ? "mixed sizes"
           : `${grp.file_size_human} each`;
@@ -1570,14 +1660,15 @@
             h("div", { class: "group-info" }, [
               h("span", { class: "group-title", text: grp.group_id.replace("grp_", "Group ") }),
               h("span", { class: `tag ${badgeCls}`, text: badgeText }),
+              grp.has_hardlinks ? h("span", { class: "tag tag-muted", text: "Hardlink" }) : null,
               h("span", { style: "font-size: 12.5px; color: var(--muted);", text: `${grp.count} copies · ${sizeLabel} · save ${grp.reclaimable_human}` }),
-              hashValue ? h("button", {
+              isSimilar ? h("span", { class: "mono", style: "font-size: 11px; color: var(--muted);", text: `d=${grp.hamming_distance ?? "?"}/64` }) : (hashValue ? h("button", {
                 class: "hash-btn mono",
                 type: "button",
                 title: hashTitle,
                 text: `${hashPrefix}${hashValue.slice(0, 12)}`,
                 onclick: () => navigator.clipboard?.writeText(hashValue).then(() => toast(isPixelMatch ? "Copied pixel SHA-256 hash" : "Copied full SHA-256 hash", "ok")),
-              }) : null,
+              }) : null),
             ]),
             h("div", { class: "row" }, [
               h("button", { class: "btn btn-sm", type: "button", text: "Compare", onclick: () => openCompare(grp) }),
@@ -1624,10 +1715,10 @@
               h("div", { class: "media-foot" }, [
                 h("span", {
                   text: item.width && item.height
-                    ? (grp.match_type === "exact_pixels" ? `${item.width}×${item.height} · ${item.format || "IMG"}` : `${item.width}×${item.height}`)
+                    ? (grp.match_type === "exact_bytes" ? `${item.width}×${item.height}` : `${item.width}×${item.height} · ${item.format || "IMG"}`)
                     : (item.format || "FILE"),
                 }),
-                h("span", { text: item.size_human || "" }),
+                h("span", { text: item.is_hardlink_sibling ? "0 B (hardlink)" : (item.size_human || "") }),
               ]),
             ]),
           ]));
@@ -1715,7 +1806,8 @@
         pydantic: "Pydantic",
         pillow: "Pillow",
         pillow_heif: "HEIC / AVIF (optional)",
-        video_thumbnails: `Video previews (${data.video_backend || "opencv/ffmpeg"})`,
+        sqlite_cache: "SQLite scan cache",
+        video_thumbnails: `Video frames & previews (${data.video_backend || "opencv/ffmpeg"})`,
       };
       for (const [k, label] of Object.entries(labels)) {
         const ok = Boolean(installed[k]);
@@ -1747,6 +1839,12 @@
           const job = await api(`/api/jobs/${encodeURIComponent(jobId)}`);
           el("progressText").textContent = job.progress_text || job.title;
           el("progressFill").style.width = `${Math.round((job.progress || 0) * 100)}%`;
+          const metaParts = [];
+          if (job.elapsed_seconds > 0) metaParts.push(`${Number(job.elapsed_seconds).toFixed(1)}s`);
+          if (job.eta_seconds !== null && job.eta_seconds !== undefined && job.status === "running") {
+            metaParts.push(`ETA ~${Number(job.eta_seconds).toFixed(0)}s`);
+          }
+          el("progressMeta").textContent = metaParts.join(" · ");
 
           if (job.status === "running") {
             state.jobTimer = setTimeout(tick, 450);
@@ -1756,12 +1854,14 @@
             el("btnScan").disabled = false;
             el("btnCancelJob").disabled = true;
             el("progressBanner").classList.remove("show");
+            el("progressMeta").textContent = "";
             if (job.status === "completed") {
               const s = await api("/api/status");
               state.report = s.report;
+              state.folderDiff = "all";
               selectRecommended();
               setView("results");
-              toast(`Found ${s.report?.summary?.total_groups || 0} exact duplicate group(s)`, "ok");
+              toast(`Found ${s.report?.summary?.total_groups || 0} duplicate group(s)`, "ok");
             } else if (job.status === "cancelled") {
               toast("Scan cancelled");
             } else if (job.status === "failed") {
@@ -1791,6 +1891,9 @@
             recursive: el("recursiveCheck").checked,
             include_videos: el("includeVideosCheck").checked,
             match_pixels: el("matchPixelsCheck").checked,
+            include_similar: el("includeSimilarCheck").checked,
+            max_hamming: Number(el("maxHammingInput").value || 6),
+            use_cache: el("useCacheCheck").checked,
             exclude_dirs: el("excludeInput").value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean),
             keep_strategy: state.keepStrategy,
             primary_folder: el("primaryFolderInput").value.trim() || null,
@@ -2022,9 +2125,11 @@
       const diff = h("div", { class: "diff-grid" });
       for (const [label, lv, rv, lw, rw] of [
         ["File size", l.size_human || "—", r.size_human || "—", Boolean(l.size && r.size && l.size < r.size), Boolean(l.size && r.size && r.size < l.size)],
+        ["EXIF tags", String(l.exif_count ?? 0), String(r.exif_count ?? 0), (l.exif_count || 0) > (r.exif_count || 0), (r.exif_count || 0) > (l.exif_count || 0)],
         ["Path length", `${l.path.length} chars`, `${r.path.length} chars`, l.path.length < r.path.length, r.path.length < l.path.length],
         ["Captured", lDate ? lDate.slice(0, 10) : "—", rDate ? rDate.slice(0, 10) : "—", Boolean(lDate && rDate && lDate < rDate), Boolean(lDate && rDate && rDate < lDate)],
         ["Format", l.format || "—", r.format || "—", false, false],
+        ["Storage", l.is_hardlink_sibling ? "Hardlink (0 B)" : "Unique inode", r.is_hardlink_sibling ? "Hardlink (0 B)" : "Unique inode", false, false],
       ]) {
         diff.appendChild(h("div", { class: `diff-left ${lw ? "diff-win" : ""}`, text: lv }));
         diff.appendChild(h("div", { class: "diff-mid", text: label }));
@@ -2068,9 +2173,9 @@
     function exportCsv() {
       if (!state.report) return;
       const esc = (v) => `"${String(v ?? "").replaceAll('"', '""')}"`;
-      const rows = [["group_id", "match_type", "media_type", "role", "sha256", "pixel_sha256", "path", "size_bytes", "captured_at"].join(",")];
+      const rows = [["group_id", "match_type", "similarity", "media_type", "role", "hardlink_sibling", "exif_count", "sha256", "pixel_sha256", "path", "size_bytes", "captured_at"].join(",")];
       for (const g of state.report.groups || []) {
-        for (const i of g.items || []) rows.push([g.group_id, g.match_type || "exact_bytes", i.media_type, state.selected.has(i.id) ? "quarantine" : "keep", i.sha256, i.pixel_sha256 || g.pixel_sha256 || "", i.path, i.size, i.captured_at].map(esc).join(","));
+        for (const i of g.items || []) rows.push([g.group_id, g.match_type || "exact_bytes", g.similarity ?? 100, i.media_type, state.selected.has(i.id) ? "quarantine" : "keep", Boolean(i.is_hardlink_sibling), i.exif_count ?? 0, i.sha256, i.pixel_sha256 || g.pixel_sha256 || "", i.path, i.size, i.captured_at].map(esc).join(","));
       }
       download(rows.join("\n"), "exact-duplicates.csv", "text/csv;charset=utf-8");
     }
@@ -2089,6 +2194,11 @@
 
     el("btnAddFolder").addEventListener("click", () => openBrowser({ title: "Add folder to scan", onSelect: addFolder }));
     el("btnToggleAdv").addEventListener("click", () => el("advPanel").classList.toggle("open"));
+    el("includeSimilarCheck").addEventListener("change", (e) => {
+      el("hammingField").style.display = e.target.checked ? "flex" : "none";
+      if (e.target.checked) el("advPanel").classList.add("open");
+    });
+    el("maxHammingInput").addEventListener("input", (e) => { el("maxHammingVal").textContent = e.target.value; });
     el("btnPickPrimary").addEventListener("click", () => openBrowser({ title: "Select primary folder", onSelect: (p) => { el("primaryFolderInput").value = p; state.keepStrategy = "primary_folder"; rerank(); } }));
     el("btnScan").addEventListener("click", startScan);
     el("btnCancelJob").addEventListener("click", async () => {

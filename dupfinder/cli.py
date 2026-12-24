@@ -6,7 +6,7 @@ import argparse
 import sys
 
 from . import __version__
-from .config import DEFAULT_KEEP_STRATEGY, KEEP_STRATEGIES, format_bytes
+from .config import DEFAULT_KEEP_STRATEGY, DEFAULT_MAX_HAMMING, KEEP_STRATEGIES, format_bytes
 from .review import delete_review_files, move_to_review, restore_batch
 from .scanner import export_report_csv, export_report_json, scan_exact_duplicates
 
@@ -14,20 +14,23 @@ from .scanner import export_report_csv, export_report_json, scan_exact_duplicate
 def _print_report(report: dict, max_groups: int = 25) -> None:
     s = report["summary"]
     print("=" * 72)
-    print("DupFinder — Exact Duplicate Report (Bytes & Pixels, ignores filenames)")
+    print("DupFinder — Duplicate Report (Bytes, Pixels & Optional Similar)")
     print("=" * 72)
     print(f"Folders scanned   : {', '.join(s.get('folders', []))}")
     print(
         f"Files scanned     : {s['total_scanned']} "
-        f"({s.get('size_candidates', 0)} same-size, {s.get('pixel_candidates', 0)} same-dimension pixel candidates)"
+        f"({s.get('size_candidates', 0)} same-size, {s.get('pixel_candidates', 0)} pixel candidates, "
+        f"{s.get('cache_hits', 0)} cache hits)"
     )
     print(
-        f"Exact copy groups : {s['total_groups']} "
+        f"Duplicate groups  : {s['total_groups']} "
         f"({s.get('image_groups', 0)} image, {s.get('video_groups', 0)} video | "
-        f"{s.get('byte_groups', s['total_groups'])} byte-exact, {s.get('pixel_groups', 0)} pixel-exact)"
+        f"{s.get('byte_groups', 0)} byte, {s.get('pixel_groups', 0)} pixel, {s.get('similar_groups', 0)} similar)"
     )
-    if s.get("match_pixels", True) and s.get("include_videos", True) and not s.get("video_pixel_backend"):
-        print("Video pixel check : skipped (install `ffmpeg` or `opencv-python-headless` to compare decoded video frames)")
+    if s.get("hardlink_groups", 0):
+        print(f"Hardlink groups   : {s['hardlink_groups']} (linked siblings free 0 B)")
+    if (s.get("match_pixels", True) or s.get("include_similar", False)) and s.get("include_videos", True) and not s.get("video_pixel_backend"):
+        print("Video frame check : skipped (install `ffmpeg` or `opencv-python-headless` for decoded video matching)")
     print(f"Redundant copies  : {s['redundant_files']}")
     print(f"Reclaimable space : {s['reclaimable_human']}")
     print(f"Keep strategy     : {s.get('keep_strategy', DEFAULT_KEEP_STRATEGY)}")
@@ -36,27 +39,38 @@ def _print_report(report: dict, max_groups: int = 25) -> None:
 
     groups = report.get("groups", [])
     if not groups:
-        print("No exact duplicate copies found.")
+        print("No duplicate copies found.")
         return
 
     for grp in groups[:max_groups]:
         kind = "VIDEO" if grp["media_type"] == "video" else "IMAGE"
-        match_label = "EXACT PIXELS" if grp.get("match_type") == "exact_pixels" else "EXACT BYTES"
+        mt = grp.get("match_type", "exact_bytes")
+        if mt == "exact_pixels":
+            match_label = "EXACT PIXELS"
+        elif mt == "similar_phash":
+            match_label = f"SIMILAR {grp.get('similarity', 0):.1f}%"
+        elif mt == "similar_video":
+            match_label = f"SIMILAR VIDEO {grp.get('similarity', 0):.1f}%"
+        else:
+            match_label = "EXACT BYTES"
         size_note = (
             f"{grp['file_size_human']} each"
             if grp.get("same_file_size", True)
             else f"{format_bytes(grp.get('file_size_min', 0))}–{format_bytes(grp.get('file_size_max', 0))}"
         )
+        hl_note = " · hardlink" if grp.get("has_hardlinks") else ""
         print(
-            f"\n[{grp['group_id']}] {kind} · {match_label} · {grp['count']} identical copies · "
+            f"\n[{grp['group_id']}] {kind} · {match_label}{hl_note} · {grp['count']} copies · "
             f"{size_note} (reclaimable {grp['reclaimable_human']})"
         )
-        if grp.get("match_type") == "exact_pixels" and grp.get("pixel_sha256"):
+        if mt == "exact_pixels" and grp.get("pixel_sha256"):
             print(f"  pixel_sha256: {grp['pixel_sha256'][:16]}…")
+        elif mt in ("similar_phash", "similar_video"):
+            print(f"  hamming distance: {grp.get('hamming_distance', 0)}/64 bits")
         else:
             print(f"  sha256: {grp['sha256'][:16]}…")
         for item in grp["items"]:
-            role = "KEEP" if item["is_recommended_keep"] else "DUP "
+            role = "KEEP" if item["is_recommended_keep"] else ("HLNK" if item.get("is_hardlink_sibling") else "DUP ")
             extra = f" ({item['size_human']}, {item['format']})" if not grp.get("same_file_size", True) else ""
             print(f"  [{role}] {item['path']}{extra}")
 
@@ -88,6 +102,10 @@ def _cmd_scan(args: argparse.Namespace) -> int:
         recursive=not args.no_recursive,
         include_videos=not args.images_only,
         match_pixels=not args.bytes_only,
+        include_similar=args.similar,
+        max_hamming=args.max_hamming,
+        use_cache=not args.no_cache,
+        cache_path=args.cache_path,
         exclude_dirs=exclude_dirs,
         keep_strategy=args.keep_strategy,
         primary_folder=args.primary_folder,
@@ -181,6 +199,19 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Skip decoded pixel/frame matching and only compare raw file bytes (SHA-256).",
     )
+    p_scan.add_argument(
+        "--similar",
+        action="store_true",
+        help="Opt-in perceptual hashing (pHash/dHash) to catch resized or compressed near-duplicates.",
+    )
+    p_scan.add_argument(
+        "--max-hamming",
+        type=int,
+        default=DEFAULT_MAX_HAMMING,
+        help="Maximum Hamming bit distance (0-20) for --similar mode (default: %(default)s).",
+    )
+    p_scan.add_argument("--no-cache", action="store_true", help="Disable persistent SQLite scan cache.")
+    p_scan.add_argument("--cache-path", default=None, metavar="FILE", help="Custom SQLite cache path.")
     p_scan.add_argument("--exclude", action="append", default=[], metavar="DIR")
     p_scan.add_argument("--keep-strategy", choices=KEEP_STRATEGIES, default=DEFAULT_KEEP_STRATEGY)
     p_scan.add_argument("--primary-folder", default=None)

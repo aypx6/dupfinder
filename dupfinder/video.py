@@ -257,3 +257,20 @@ def compute_video_pixel_hash(path: Path) -> str:
         "Exact video frame hashing requires either `ffmpeg` on PATH or "
         "`opencv-python-headless`."
     )
+
+
+def compute_video_keyframe_hashes(
+    path: Path,
+    *,
+    num_frames: int = 5,
+) -> tuple[list[str], dict[str, Any]]:
+    """Extract keyframes and return perceptual `pHash` hex digests plus video metadata.
+
+    Only used when the user opts into `include_similar=True` and `ffmpeg` or
+    OpenCV is installed.
+    """
+    from .perceptual import compute_phash
+
+    frames, meta = extract_video_keyframes(path, num_frames=max(1, num_frames))
+    hashes = [compute_phash(frame) for frame in frames]
+    return hashes, meta

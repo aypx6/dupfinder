@@ -216,6 +216,42 @@ class FastAPIExactDupTestCase(unittest.TestCase):
         self.assertEqual(rem_grp["match_type"], "exact_bytes")
         self.assertEqual(mv.json()["report"]["summary"]["pixel_groups"], 0)
 
+        # Verify new keep strategies work via /api/rerank.
+        for strat in ("smallest_size", "most_metadata"):
+            rr = self.client.post(
+                "/api/rerank",
+                json={"keep_strategy": strat},
+                headers=self.headers,
+            )
+            self.assertEqual(rr.status_code, 200)
+            self.assertEqual(rr.json()["report"]["summary"]["keep_strategy"], strat)
+
+    def test_api_opt_in_similar_and_job_eta(self) -> None:
+        started = self.client.post(
+            "/api/scan",
+            json={
+                "folders": [str(self.imgs), str(self.other)],
+                "include_similar": True,
+                "max_hamming": 8,
+                "use_cache": False,
+            },
+            headers=self.headers,
+        )
+        self.assertEqual(started.status_code, 202)
+        job_data = started.json()["job"]
+        self.assertIn("eta_seconds", job_data)
+        job_id = job_data["id"]
+        job = {}
+        for _ in range(50):
+            job = self.client.get(f"/api/jobs/{job_id}").json()
+            if job["status"] != "running":
+                break
+            time.sleep(0.05)
+        self.assertEqual(job["status"], "completed")
+        rep = self.client.get("/api/status").json()["report"]
+        self.assertEqual(rep["summary"]["total_groups"], 1)
+        self.assertEqual(rep["groups"][0]["match_type"], "similar_phash")
+
 
 if __name__ == "__main__":
     unittest.main()

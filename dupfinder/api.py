@@ -29,8 +29,10 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from PIL import Image, ImageOps, UnidentifiedImageError
 
 from . import __version__
+from .cache import default_cache_path
 from .config import (
     DEFAULT_KEEP_STRATEGY,
+    DEFAULT_MAX_HAMMING,
     KEEP_STRATEGIES,
     REQUIRED_PYTHON_STR,
     SUPPORTED_EXTENSIONS,
@@ -40,7 +42,12 @@ from .config import (
     register_heif_support,
 )
 from .review import delete_review_files, list_review_batches, move_to_review, restore_batch
-from .scanner import ScanCancelledError, apply_keep_strategy, scan_exact_duplicates
+from .scanner import (
+    ScanCancelledError,
+    apply_keep_strategy,
+    compute_group_reclaimable_bytes,
+    scan_exact_duplicates,
+)
 from .schemas import (
     BrowseRequest,
     HealthResponse,
@@ -76,6 +83,7 @@ def detect_capabilities() -> dict[str, Any]:
     video_backend = detect_video_backend()
     installed["pillow_heif"] = heif_ok
     installed["video_thumbnails"] = video_backend is not None
+    installed["sqlite_cache"] = True
 
     return {
         "required_python": REQUIRED_PYTHON_STR,
@@ -85,8 +93,10 @@ def detect_capabilities() -> dict[str, Any]:
         "cpu_count": os.cpu_count() or 1,
         "home_dir": str(Path.home().resolve()),
         "cwd": str(Path.cwd().resolve()),
+        "cache_path": str(default_cache_path()),
         "keep_strategies": list(KEEP_STRATEGIES),
         "default_keep_strategy": DEFAULT_KEEP_STRATEGY,
+        "default_max_hamming": DEFAULT_MAX_HAMMING,
     }
 
 
@@ -157,9 +167,7 @@ class AppState:
                 if not any(i.get("is_recommended_keep") for i in kept):
                     kept[0]["is_recommended_keep"] = True
                     grp["recommended_keep_path"] = kept[0]["path"]
-                reclaimable = sum(
-                    int(i.get("size", 0)) for i in kept if not i.get("is_recommended_keep")
-                )
+                reclaimable, has_hl, hl_siblings = compute_group_reclaimable_bytes(kept)
                 sizes = [int(i.get("size", 0)) for i in kept]
                 keep_item = next((i for i in kept if i.get("is_recommended_keep")), kept[0])
                 grp["items"] = kept
@@ -170,9 +178,13 @@ class AppState:
                 grp["file_size_min"] = min(sizes)
                 grp["file_size_max"] = max(sizes)
                 grp["same_file_size"] = min(sizes) == max(sizes)
+                grp["has_hardlinks"] = has_hl
+                grp["hardlink_sibling_count"] = hl_siblings
                 unique_shas = {i.get("sha256") for i in kept if i.get("sha256")}
                 if len(unique_shas) == 1:
                     grp["match_type"] = "exact_bytes"
+                    grp["similarity"] = 100.0
+                    grp["hamming_distance"] = 0
                     grp["sha256"] = next(iter(unique_shas))
                 grp["reclaimable_bytes"] = reclaimable
                 grp["reclaimable_human"] = format_bytes(reclaimable)
@@ -184,11 +196,16 @@ class AppState:
             summary = self.active_report.setdefault("summary", {})
             video_groups = sum(1 for g in new_groups if g.get("media_type") == "video")
             pixel_groups = sum(1 for g in new_groups if g.get("match_type") == "exact_pixels")
+            similar_groups = sum(
+                1 for g in new_groups if g.get("match_type") in ("similar_phash", "similar_video")
+            )
             summary["total_groups"] = len(new_groups)
             summary["image_groups"] = len(new_groups) - video_groups
             summary["video_groups"] = video_groups
-            summary["byte_groups"] = len(new_groups) - pixel_groups
+            summary["byte_groups"] = len(new_groups) - pixel_groups - similar_groups
             summary["pixel_groups"] = pixel_groups
+            summary["similar_groups"] = similar_groups
+            summary["hardlink_groups"] = sum(1 for g in new_groups if g.get("has_hardlinks"))
             summary["redundant_files"] = sum(int(g.get("redundant_count", 0)) for g in new_groups)
             total_reclaim = sum(int(g.get("reclaimable_bytes", 0)) for g in new_groups)
             summary["reclaimable_bytes"] = total_reclaim
@@ -211,6 +228,7 @@ class AppState:
             "created_at": datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds"),
             "finished_at": None,
             "elapsed_seconds": 0.0,
+            "eta_seconds": None,
             "logs": [],
             "result": None,
             "error": None,
@@ -252,7 +270,13 @@ class AppState:
             if not job:
                 return
             job.update(fields)
-            job["elapsed_seconds"] = round(time.perf_counter() - job["_t0"], 2)
+            elapsed = max(0.0, time.perf_counter() - job["_t0"])
+            job["elapsed_seconds"] = round(elapsed, 2)
+            prog = float(job.get("progress") or 0.0)
+            if job.get("status") == "running" and 0.03 <= prog < 0.999:
+                job["eta_seconds"] = round(elapsed * (1.0 - prog) / prog, 1)
+            else:
+                job["eta_seconds"] = None
 
     def serialize_job(self, job_id: str) -> dict[str, Any] | None:
         with self.lock:
@@ -524,6 +548,9 @@ def create_app(*, default_review_dir: str | None = None) -> FastAPI:
                     recursive=req.recursive,
                     include_videos=req.include_videos,
                     match_pixels=req.match_pixels,
+                    include_similar=req.include_similar,
+                    max_hamming=req.max_hamming,
+                    use_cache=req.use_cache,
                     exclude_dirs=exclude_dirs,
                     keep_strategy=req.keep_strategy,
                     primary_folder=req.primary_folder,

@@ -11,6 +11,7 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw, PngImagePlugin
 
+from dupfinder.perceptual import video_frame_distance
 from dupfinder.cli import build_parser
 from dupfinder.config import REQUIRED_PYTHON_VERSION, compute_sha256, enforce_python_version, format_bytes
 from dupfinder.review import delete_review_files, list_review_batches, move_to_review, restore_batch
@@ -194,14 +195,127 @@ class ExactDupCoreTestCase(unittest.TestCase):
         self.assertEqual(report["summary"]["total_groups"], 1)
         self.assertEqual(report["groups"][0]["match_type"], "exact_pixels")
 
+    def test_sqlite_cache_hits_and_invalidation(self) -> None:
+        cache_db = self.tmp / "cache.sqlite3"
+        f1 = self.dir_a / "c1.png"
+        f2 = self.dir_b / "c2.png"
+        _make_img(f1, (50, 100, 180), (96, 96))
+        shutil.copy2(f1, f2)
+
+        r1 = scan_exact_duplicates([self.dir_a, self.dir_b], use_cache=True, cache_path=cache_db)
+        self.assertTrue(cache_db.exists())
+        self.assertEqual(r1["summary"]["cache_hits"], 0)
+        self.assertEqual(r1["summary"]["total_groups"], 1)
+
+        r2 = scan_exact_duplicates([self.dir_a, self.dir_b], use_cache=True, cache_path=cache_db)
+        self.assertEqual(r2["summary"]["cache_hits"], 2)
+        self.assertEqual(r2["summary"]["total_groups"], 1)
+
+        # Modify f2 -> mtime/content changes -> cache must NOT report stale match.
+        _make_img(f2, (200, 40, 40), (96, 96))
+        r3 = scan_exact_duplicates([self.dir_a, self.dir_b], use_cache=True, cache_path=cache_db)
+        self.assertEqual(r3["summary"]["total_groups"], 0)
+
+    def test_hardlink_detection_frees_zero_bytes(self) -> None:
+        f1 = self.dir_a / "orig.png"
+        hl = self.dir_b / "linked.png"
+        _make_img(f1, (20, 140, 90), (100, 100))
+        os.link(f1, hl)
+
+        report = scan_exact_duplicates([self.dir_a, self.dir_b], use_cache=False)
+        self.assertEqual(report["summary"]["total_groups"], 1)
+        self.assertEqual(report["summary"]["hardlink_groups"], 1)
+        grp = report["groups"][0]
+        self.assertTrue(grp["has_hardlinks"])
+        self.assertEqual(grp["reclaimable_bytes"], 0)
+        self.assertEqual(sum(1 for i in grp["items"] if i["is_hardlink_sibling"]), 1)
+
+    def test_keep_strategies_smallest_size_and_most_metadata(self) -> None:
+        base = Image.new("RGB", (80, 60), (45, 110, 210))
+        ImageDraw.Draw(base).rectangle([8, 8, 70, 50], fill=(240, 210, 50))
+
+        # Big BMP (no EXIF) vs compact PNG (with EXIF).
+        big_bmp = self.dir_a / "a.bmp"
+        rich_png = self.dir_b / "very_long_folder_name_copy.png"
+        base.save(big_bmp, format="BMP")
+
+        exif = base.getexif()
+        exif[271] = "TestCam"
+        exif[272] = "Model X"
+        exif[306] = "2024:05:10 12:30:00"
+        base.save(rich_png, format="PNG", exif=exif)
+
+        report = scan_exact_duplicates(
+            [self.dir_a, self.dir_b],
+            match_pixels=True,
+            use_cache=False,
+            keep_strategy="smallest_size",
+        )
+        grp = report["groups"][0]
+        self.assertEqual(Path(grp["recommended_keep_path"]).name, "very_long_folder_name_copy.png")
+
+        apply_keep_strategy(report, keep_strategy="most_metadata")
+        self.assertEqual(Path(grp["recommended_keep_path"]).name, "very_long_folder_name_copy.png")
+        self.assertGreater(next(i for i in grp["items"] if i["is_recommended_keep"])["exif_count"], 0)
+
+    def test_opt_in_perceptual_hashing_and_video_frame_distance(self) -> None:
+        # Build a non-uniform textured scene so pHash/dHash cleanly discriminate.
+        scene = Image.new("RGB", (200, 200), (20, 40, 80))
+        draw = ImageDraw.Draw(scene)
+        draw.rectangle([10, 10, 120, 90], fill=(240, 180, 40))
+        draw.ellipse([90, 80, 190, 190], fill=(40, 200, 150))
+        draw.polygon([(20, 180), (90, 110), (140, 190)], fill=(210, 70, 90))
+
+        orig = self.dir_a / "scene.png"
+        compressed_resized = self.dir_b / "whatsapp_copy.jpg"
+        different = self.dir_b / "unrelated.png"
+        scene.save(orig, format="PNG")
+        scene.resize((100, 100), Image.Resampling.LANCZOS).save(compressed_resized, format="JPEG", quality=60)
+
+        # Unrelated inverted pattern.
+        other = Image.new("RGB", (200, 200), (240, 240, 240))
+        od = ImageDraw.Draw(other)
+        od.rectangle([0, 0, 200, 100], fill=(10, 10, 10))
+        od.rectangle([120, 120, 200, 200], fill=(200, 30, 30))
+        other.save(different, format="PNG")
+
+        # Default (include_similar=False) MUST NOT group lossy resized JPEG.
+        exact_only = scan_exact_duplicates([self.dir_a, self.dir_b], use_cache=False, include_similar=False)
+        self.assertEqual(exact_only["summary"]["total_groups"], 0)
+
+        # Opt-in include_similar=True MUST group orig + compressed_resized, excluding unrelated.
+        sim = scan_exact_duplicates(
+            [self.dir_a, self.dir_b],
+            use_cache=False,
+            include_similar=True,
+            max_hamming=8,
+        )
+        self.assertEqual(sim["summary"]["total_groups"], 1)
+        self.assertEqual(sim["summary"]["similar_groups"], 1)
+        grp = sim["groups"][0]
+        self.assertEqual(grp["match_type"], "similar_phash")
+        self.assertEqual({i["name"] for i in grp["items"]}, {"scene.png", "whatsapp_copy.jpg"})
+        self.assertGreaterEqual(grp["similarity"], 80.0)
+
+        # Keyframe video distance helper check.
+        self.assertEqual(video_frame_distance(["0000000000000000", "ffffffffffffffff"], ["0000000000000001", "fffffffffffffffe"]), 1)
+        self.assertGreater(video_frame_distance(["0000000000000000"], ["ffffffffffffffff"]), 32)
+
     def test_cli_parser(self) -> None:
         self.assertEqual(format_bytes(1536), "1.5 KB")
         p = build_parser()
-        args = p.parse_args(["scan", "/tmp/a", "--images-only", "--bytes-only", "--keep-strategy", "oldest"])
+        args = p.parse_args([
+            "scan", "/tmp/a",
+            "--images-only", "--bytes-only", "--similar", "--max-hamming", "5",
+            "--no-cache", "--keep-strategy", "most_metadata",
+        ])
         self.assertEqual(args.command, "scan")
         self.assertTrue(args.images_only)
         self.assertTrue(args.bytes_only)
-        self.assertEqual(args.keep_strategy, "oldest")
+        self.assertTrue(args.similar)
+        self.assertEqual(args.max_hamming, 5)
+        self.assertTrue(args.no_cache)
+        self.assertEqual(args.keep_strategy, "most_metadata")
 
 
 if __name__ == "__main__":

@@ -157,11 +157,23 @@ class AppState:
                 if not any(i.get("is_recommended_keep") for i in kept):
                     kept[0]["is_recommended_keep"] = True
                     grp["recommended_keep_path"] = kept[0]["path"]
-                file_size = int(kept[0].get("size", 0))
-                reclaimable = file_size * (len(kept) - 1)
+                reclaimable = sum(
+                    int(i.get("size", 0)) for i in kept if not i.get("is_recommended_keep")
+                )
+                sizes = [int(i.get("size", 0)) for i in kept]
+                keep_item = next((i for i in kept if i.get("is_recommended_keep")), kept[0])
                 grp["items"] = kept
                 grp["count"] = len(kept)
                 grp["redundant_count"] = len(kept) - 1
+                grp["file_size"] = int(keep_item.get("size", 0))
+                grp["file_size_human"] = format_bytes(grp["file_size"])
+                grp["file_size_min"] = min(sizes)
+                grp["file_size_max"] = max(sizes)
+                grp["same_file_size"] = min(sizes) == max(sizes)
+                unique_shas = {i.get("sha256") for i in kept if i.get("sha256")}
+                if len(unique_shas) == 1:
+                    grp["match_type"] = "exact_bytes"
+                    grp["sha256"] = next(iter(unique_shas))
                 grp["reclaimable_bytes"] = reclaimable
                 grp["reclaimable_human"] = format_bytes(reclaimable)
                 new_groups.append(grp)
@@ -171,9 +183,12 @@ class AppState:
             self.active_report["groups"] = new_groups
             summary = self.active_report.setdefault("summary", {})
             video_groups = sum(1 for g in new_groups if g.get("media_type") == "video")
+            pixel_groups = sum(1 for g in new_groups if g.get("match_type") == "exact_pixels")
             summary["total_groups"] = len(new_groups)
             summary["image_groups"] = len(new_groups) - video_groups
             summary["video_groups"] = video_groups
+            summary["byte_groups"] = len(new_groups) - pixel_groups
+            summary["pixel_groups"] = pixel_groups
             summary["redundant_files"] = sum(int(g.get("redundant_count", 0)) for g in new_groups)
             total_reclaim = sum(int(g.get("reclaimable_bytes", 0)) for g in new_groups)
             summary["reclaimable_bytes"] = total_reclaim
@@ -508,6 +523,7 @@ def create_app(*, default_review_dir: str | None = None) -> FastAPI:
                     folders,
                     recursive=req.recursive,
                     include_videos=req.include_videos,
+                    match_pixels=req.match_pixels,
                     exclude_dirs=exclude_dirs,
                     keep_strategy=req.keep_strategy,
                     primary_folder=req.primary_folder,

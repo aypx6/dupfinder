@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import shutil
 import subprocess
 import tempfile
@@ -94,8 +96,6 @@ def _probe_video_ffprobe(path: Path) -> dict[str, Any]:
         str(path),
     ]
     out = subprocess.check_output(cmd, stderr=subprocess.DEVNULL, text=True)
-    import json
-
     data = json.loads(out)
     streams = data.get("streams") or [{}]
     st = streams[0]
@@ -168,3 +168,92 @@ def extract_video_thumbnail(path: Path) -> Image.Image:
     """Return a single representative RGB frame for video thumbnail preview."""
     frames, _ = extract_video_keyframes(path, num_frames=1)
     return frames[0]
+
+
+def probe_video_metadata(path: Path) -> dict[str, Any]:
+    """Read video dimensions and duration without decoding full frame streams."""
+    backend = detect_video_backend()
+    if backend == "ffmpeg":
+        return _probe_video_ffprobe(path)
+    if backend == "opencv":
+        import cv2
+
+        cap = cv2.VideoCapture(str(path))
+        if not cap.isOpened():
+            raise RuntimeError(f"Could not open video: {path}")
+        try:
+            frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+            fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+            width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
+            height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+            duration = round(frame_count / fps, 2) if (frame_count > 0 and fps > 0) else 0.0
+            return {
+                "width": width,
+                "height": height,
+                "duration": duration,
+                "fps": round(fps, 2),
+                "frame_count": frame_count,
+            }
+        finally:
+            cap.release()
+    raise RuntimeError(
+        "Video metadata probing requires `ffmpeg` or `opencv-python-headless`."
+    )
+
+
+def compute_video_pixel_hash(path: Path) -> str:
+    """Compute an exact SHA-256 hash of a video's decoded visual frames.
+
+    Ignores filename, container format (e.g. MP4 vs MKV vs MOV), and metadata tags.
+    """
+    backend = detect_video_backend()
+    if backend == "ffmpeg":
+        # `-f hash -hash sha256 -map 0:v:0` hashes every decoded video frame natively.
+        cmd = [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-i",
+            str(path),
+            "-map",
+            "0:v:0",
+            "-f",
+            "hash",
+            "-hash",
+            "sha256",
+            "-",
+        ]
+        out = subprocess.check_output(cmd, stderr=subprocess.PIPE, text=True).strip()
+        if not out.startswith("SHA256="):
+            raise RuntimeError(f"Unexpected ffmpeg hash output for {path}: {out!r}")
+        return out.split("=", 1)[1].strip()
+
+    if backend == "opencv":
+        import cv2
+
+        cap = cv2.VideoCapture(str(path))
+        if not cap.isOpened():
+            raise RuntimeError(f"Could not open video: {path}")
+        digest = hashlib.sha256()
+        frame_count = 0
+        try:
+            while True:
+                ok, frame = cap.read()
+                if not ok or frame is None:
+                    break
+                h, w = frame.shape[:2]
+                rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                digest.update(f"F:{w}x{h}:".encode("ascii"))
+                digest.update(rgb.tobytes())
+                frame_count += 1
+        finally:
+            cap.release()
+        if frame_count == 0:
+            raise RuntimeError(f"No readable frames in video: {path}")
+        digest.update(f":N={frame_count}".encode("ascii"))
+        return digest.hexdigest()
+
+    raise RuntimeError(
+        "Exact video frame hashing requires either `ffmpeg` on PATH or "
+        "`opencv-python-headless`."
+    )

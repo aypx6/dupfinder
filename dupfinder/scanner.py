@@ -1,4 +1,7 @@
-"""Fast exact-copy duplicate scanner (byte size -> partial hash -> full SHA-256)."""
+"""Exact duplicate scanner: byte-exact SHA-256 plus exact decoded pixel/frame matching.
+
+Matching never depends on filenames or titles.
+"""
 
 from __future__ import annotations
 
@@ -24,6 +27,7 @@ from .config import (
     format_bytes,
     register_heif_support,
 )
+from .video import compute_video_pixel_hash, detect_video_backend, probe_video_metadata
 
 PARTIAL_EDGE_BYTES = 64 * 1024  # 64 KiB head + 64 KiB tail
 
@@ -66,6 +70,51 @@ def compute_partial_hash(path: Path, file_size: int) -> str:
         if file_size > PARTIAL_EDGE_BYTES * 2:
             fh.seek(-PARTIAL_EDGE_BYTES, os.SEEK_END)
             digest.update(fh.read(PARTIAL_EDGE_BYTES))
+    return digest.hexdigest()
+
+
+def _read_image_dimensions(path: Path) -> tuple[int, int] | None:
+    """Read displayed image (width, height) from header without decoding pixels."""
+    register_heif_support()
+    try:
+        with Image.open(path) as img:
+            w, h = img.size
+            if w <= 0 or h <= 0:
+                return None
+            try:
+                orientation = img.getexif().get(274, 1)
+            except Exception:
+                orientation = 1
+            if orientation in (5, 6, 7, 8):
+                w, h = h, w
+            return int(w), int(h)
+    except (UnidentifiedImageError, OSError, ValueError):
+        return None
+
+
+def compute_image_pixel_hash(path: Path) -> str:
+    """Compute an exact SHA-256 hash of an image's decoded RGBA pixels.
+
+    Ignores filename, container/format (PNG, BMP, TIFF, lossless WebP, etc.),
+    and metadata (EXIF, XMP, comments). EXIF orientation is applied first so
+    two images that render identically pixel-for-pixel produce the same hash.
+    """
+    register_heif_support()
+    digest = hashlib.sha256()
+    with Image.open(path) as img:
+        n_frames = int(getattr(img, "n_frames", 1) or 1)
+        is_animated = bool(getattr(img, "is_animated", False)) and n_frames > 1
+        if is_animated:
+            digest.update(f"ANIM:{n_frames}:".encode("ascii"))
+            for frame_idx in range(n_frames):
+                img.seek(frame_idx)
+                frame = ImageOps.exif_transpose(img).convert("RGBA")
+                digest.update(f"F:{frame.width}x{frame.height}:".encode("ascii"))
+                digest.update(frame.tobytes())
+        else:
+            frame = ImageOps.exif_transpose(img).convert("RGBA")
+            digest.update(f"IMG:{frame.width}x{frame.height}:RGBA:".encode("ascii"))
+            digest.update(frame.tobytes())
     return digest.hexdigest()
 
 
@@ -165,7 +214,12 @@ def _extract_exif_captured_at(path: Path, fallback_mtime: float) -> str:
     )
 
 
-def _read_media_info(path: Path, stat: os.stat_result, sha256: str) -> dict[str, Any]:
+def _read_media_info(
+    path: Path,
+    stat: os.stat_result,
+    sha256: str,
+    pixel_sha256: str | None = None,
+) -> dict[str, Any]:
     is_video = path.suffix.lower() in VIDEO_EXTENSIONS
     modified = (
         datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc)
@@ -188,7 +242,7 @@ def _read_media_info(path: Path, stat: os.stat_result, sha256: str) -> dict[str,
         except (UnidentifiedImageError, OSError, ValueError):
             pass
 
-    return {
+    info: dict[str, Any] = {
         "path": str(path),
         "name": path.name,
         "parent": str(path.parent),
@@ -202,6 +256,9 @@ def _read_media_info(path: Path, stat: os.stat_result, sha256: str) -> dict[str,
         "modified": modified,
         "sha256": sha256,
     }
+    if pixel_sha256:
+        info["pixel_sha256"] = pixel_sha256
+    return info
 
 
 def _keep_sort_key(
@@ -243,8 +300,28 @@ def apply_keep_strategy(
         for idx, item in enumerate(items):
             item["is_recommended_keep"] = idx == 0
         grp["recommended_keep_path"] = items[0]["path"]
-    report.setdefault("summary", {})["keep_strategy"] = keep_strategy
-    report["summary"]["primary_folder"] = str(primary_path) if primary_path else None
+        reclaimable = sum(int(i.get("size", 0)) for i in items[1:])
+        grp["reclaimable_bytes"] = reclaimable
+        grp["reclaimable_human"] = format_bytes(reclaimable)
+        sizes = [int(i.get("size", 0)) for i in items]
+        grp["file_size"] = int(items[0].get("size", 0))
+        grp["file_size_human"] = format_bytes(grp["file_size"])
+        grp["file_size_min"] = min(sizes)
+        grp["file_size_max"] = max(sizes)
+        grp["same_file_size"] = grp["file_size_min"] == grp["file_size_max"]
+
+    groups = report.get("groups", [])
+    groups.sort(key=lambda g: (-g.get("reclaimable_bytes", 0), -g.get("count", 0), g.get("sha256", "")))
+    for idx, grp in enumerate(groups, start=1):
+        if not grp.get("group_id"):
+            grp["group_id"] = f"grp_{idx:04d}"
+
+    reclaimable_total = sum(int(g.get("reclaimable_bytes", 0)) for g in groups)
+    summary = report.setdefault("summary", {})
+    summary["keep_strategy"] = keep_strategy
+    summary["primary_folder"] = str(primary_path) if primary_path else None
+    summary["reclaimable_bytes"] = reclaimable_total
+    summary["reclaimable_human"] = format_bytes(reclaimable_total)
     return report
 
 
@@ -253,13 +330,20 @@ def scan_exact_duplicates(
     *,
     recursive: bool = True,
     include_videos: bool = True,
+    match_pixels: bool = True,
     exclude_dirs: Iterable[str | Path] = (),
     keep_strategy: str = DEFAULT_KEEP_STRATEGY,
     primary_folder: str | None = None,
     on_progress: Callable[[int, int, str], None] | None = None,
     cancel_event: threading.Event | None = None,
 ) -> dict[str, Any]:
-    """Find 100% byte-for-byte identical copies across one or more folders."""
+    """Find exact duplicate copies across one or more folders, ignoring filenames/titles.
+
+    Stage 1 matches 100% byte-for-byte identical files (size -> partial blake2b -> SHA-256).
+    Stage 2 (when `match_pixels=True`) additionally matches images (and videos when ffmpeg
+    or OpenCV is installed) whose decoded pixels/frames are 100% identical even if their
+    filename, metadata (EXIF/XMP/tags), or container/format differs.
+    """
     if keep_strategy not in KEEP_STRATEGIES:
         raise ValueError(f"keep_strategy must be one of {KEEP_STRATEGIES}, got {keep_strategy!r}.")
 
@@ -305,6 +389,7 @@ def scan_exact_duplicates(
         entry for bucket in partial_buckets.values() if len(bucket) >= 2 for entry in bucket
     ]
     sha_buckets: dict[str, list[tuple[Path, os.stat_result]]] = defaultdict(list)
+    file_sha_map: dict[Path, str] = {}
     total_full = len(full_candidates)
 
     for idx, (p, st) in enumerate(full_candidates, start=1):
@@ -312,28 +397,188 @@ def scan_exact_duplicates(
         try:
             digest = compute_sha256(p)
             sha_buckets[digest].append((p, st))
+            file_sha_map[p] = digest
         except OSError as exc:
             errors.append({"path": str(p), "error": str(exc)})
         if on_progress:
             on_progress(idx, max(1, total_full), f"Verifying SHA-256 {idx}/{total_full}")
 
-    groups: list[dict[str, Any]] = []
+    # Build deduplicated file clusters: each byte-identical SHA-256 group is 1 cluster;
+    # every remaining file is a singleton cluster.
+    clusters: list[dict[str, Any]] = []
+    clustered_paths: set[Path] = set()
     for digest, entries in sha_buckets.items():
+        clusters.append(
+            {
+                "entries": list(entries),
+                "rep_path": entries[0][0],
+                "is_video": entries[0][0].suffix.lower() in VIDEO_EXTENSIONS,
+                "sha256": digest,
+                "pixel_sha256": None,
+            }
+        )
+        for p, _ in entries:
+            clustered_paths.add(p)
+
+    for bucket in size_buckets.values():
+        for p, st in bucket:
+            if p in clustered_paths:
+                continue
+            clusters.append(
+                {
+                    "entries": [(p, st)],
+                    "rep_path": p,
+                    "is_video": p.suffix.lower() in VIDEO_EXTENSIONS,
+                    "sha256": file_sha_map.get(p),
+                    "pixel_sha256": None,
+                }
+            )
+
+    # Stage 3: exact decoded pixel / frame verification (independent of title/format/metadata).
+    pixel_candidates_count = 0
+    video_pixel_candidates_count = 0
+    video_backend: str | None = detect_video_backend() if (match_pixels and include_videos) else None
+    merged_groups: list[tuple[list[tuple[Path, os.stat_result]], str | None]] = []
+
+    if match_pixels and len(clusters) >= 2:
+        # 3a. Images: cheap header dimension filter -> full RGBA pixel SHA-256 on collisions.
+        dim_buckets: dict[tuple[int, int], list[int]] = defaultdict(list)
+        image_cluster_indices = [i for i, c in enumerate(clusters) if not c["is_video"]]
+        total_img_headers = len(image_cluster_indices)
+        for step, ci in enumerate(image_cluster_indices, start=1):
+            _check_cancel(cancel_event)
+            dims = _read_image_dimensions(clusters[ci]["rep_path"])
+            if dims is not None:
+                dim_buckets[dims].append(ci)
+            if on_progress and (step % 25 == 0 or step == total_img_headers):
+                on_progress(step, max(1, total_img_headers), f"Reading image dimensions {step}/{total_img_headers}")
+
+        pixel_cand_indices = [
+            ci for bucket in dim_buckets.values() if len(bucket) >= 2 for ci in bucket
+        ]
+        pixel_candidates_count = len(pixel_cand_indices)
+        pixel_buckets: dict[str, list[int]] = defaultdict(list)
+        for step, ci in enumerate(pixel_cand_indices, start=1):
+            _check_cancel(cancel_event)
+            rep_path = clusters[ci]["rep_path"]
+            try:
+                phash = compute_image_pixel_hash(rep_path)
+                clusters[ci]["pixel_sha256"] = phash
+                pixel_buckets[phash].append(ci)
+            except Exception as exc:
+                errors.append({"path": str(rep_path), "error": f"Pixel hash failed: {exc}"})
+            if on_progress:
+                on_progress(
+                    step,
+                    max(1, pixel_candidates_count),
+                    f"Checking exact pixels {step}/{pixel_candidates_count}",
+                )
+
+        used_clusters: set[int] = set()
+        for phash, cindices in pixel_buckets.items():
+            if len(cindices) >= 2:
+                combined: list[tuple[Path, os.stat_result]] = []
+                for ci in cindices:
+                    combined.extend(clusters[ci]["entries"])
+                    used_clusters.add(ci)
+                merged_groups.append((combined, phash))
+
+        # 3b. Videos: when ffmpeg or OpenCV is available, probe metadata -> full frame stream hash.
+        if include_videos and video_backend is not None:
+            vmeta_buckets: dict[tuple[int, int, int], list[int]] = defaultdict(list)
+            video_cluster_indices = [i for i, c in enumerate(clusters) if c["is_video"]]
+            for step, ci in enumerate(video_cluster_indices, start=1):
+                _check_cancel(cancel_event)
+                rep_path = clusters[ci]["rep_path"]
+                try:
+                    meta = probe_video_metadata(rep_path)
+                    w = int(meta.get("width") or 0)
+                    h = int(meta.get("height") or 0)
+                    dur_dec = int(round(float(meta.get("duration") or 0.0) * 10))
+                    if w > 0 and h > 0:
+                        vmeta_buckets[(w, h, dur_dec)].append(ci)
+                except Exception as exc:
+                    errors.append({"path": str(rep_path), "error": f"Video probe failed: {exc}"})
+
+            vid_cand_indices = [
+                ci for bucket in vmeta_buckets.values() if len(bucket) >= 2 for ci in bucket
+            ]
+            video_pixel_candidates_count = len(vid_cand_indices)
+            vpixel_buckets: dict[str, list[int]] = defaultdict(list)
+            for step, ci in enumerate(vid_cand_indices, start=1):
+                _check_cancel(cancel_event)
+                rep_path = clusters[ci]["rep_path"]
+                try:
+                    vhash = compute_video_pixel_hash(rep_path)
+                    clusters[ci]["pixel_sha256"] = vhash
+                    vpixel_buckets[vhash].append(ci)
+                except Exception as exc:
+                    errors.append({"path": str(rep_path), "error": f"Video frame hash failed: {exc}"})
+                if on_progress:
+                    on_progress(
+                        step,
+                        max(1, video_pixel_candidates_count),
+                        f"Checking video frames {step}/{video_pixel_candidates_count}",
+                    )
+
+            for vhash, cindices in vpixel_buckets.items():
+                if len(cindices) >= 2:
+                    combined = []
+                    for ci in cindices:
+                        combined.extend(clusters[ci]["entries"])
+                        used_clusters.add(ci)
+                    merged_groups.append((combined, vhash))
+
+        # Preserve byte-exact groups that did not merge with any other cluster.
+        for ci, c in enumerate(clusters):
+            if ci in used_clusters:
+                continue
+            if len(c["entries"]) >= 2:
+                merged_groups.append((c["entries"], c["pixel_sha256"]))
+    else:
+        for c in clusters:
+            if len(c["entries"]) >= 2:
+                merged_groups.append((c["entries"], None))
+
+    groups: list[dict[str, Any]] = []
+    for entries, pixel_sha in merged_groups:
         if len(entries) < 2:
             continue
-        members = [_read_media_info(p, st, digest) for p, st in entries]
-        file_size = int(members[0]["size"])
-        reclaimable = file_size * (len(members) - 1)
+        members: list[dict[str, Any]] = []
+        unique_file_shas: set[str] = set()
+        for p, st in entries:
+            digest = file_sha_map.get(p)
+            if digest is None:
+                try:
+                    digest = compute_sha256(p)
+                    file_sha_map[p] = digest
+                except OSError as exc:
+                    errors.append({"path": str(p), "error": str(exc)})
+                    continue
+            unique_file_shas.add(digest)
+            members.append(_read_media_info(p, st, digest, pixel_sha256=pixel_sha))
+        if len(members) < 2:
+            continue
+
+        match_type = "exact_bytes" if len(unique_file_shas) == 1 else "exact_pixels"
+        sizes = [int(m["size"]) for m in members]
+        file_size = sizes[0]
         media_type = "video" if members[0]["media_type"] == "video" else "image"
+        reclaimable = sum(sizes[1:])
         groups.append(
             {
                 "group_id": "",
-                "sha256": digest,
+                "match_type": match_type,
+                "sha256": members[0]["sha256"],
+                "pixel_sha256": pixel_sha,
                 "media_type": media_type,
                 "count": len(members),
                 "redundant_count": len(members) - 1,
                 "file_size": file_size,
                 "file_size_human": format_bytes(file_size),
+                "file_size_min": min(sizes),
+                "file_size_max": max(sizes),
+                "same_file_size": min(sizes) == max(sizes),
                 "reclaimable_bytes": reclaimable,
                 "reclaimable_human": format_bytes(reclaimable),
                 "recommended_keep_path": "",
@@ -341,27 +586,29 @@ def scan_exact_duplicates(
             }
         )
 
-    groups.sort(key=lambda g: (-g["reclaimable_bytes"], -g["count"], g["sha256"]))
-    for idx, grp in enumerate(groups, start=1):
-        grp["group_id"] = f"grp_{idx:04d}"
-
     redundant_files = sum(g["redundant_count"] for g in groups)
-    reclaimable_total = sum(g["reclaimable_bytes"] for g in groups)
     video_groups = sum(1 for g in groups if g["media_type"] == "video")
+    pixel_groups = sum(1 for g in groups if g["match_type"] == "exact_pixels")
 
     report: dict[str, Any] = {
         "summary": {
             "folders": resolved_folders,
             "recursive": recursive,
             "include_videos": include_videos,
+            "match_pixels": match_pixels,
             "total_scanned": len(paths),
             "size_candidates": total_size_cand,
+            "pixel_candidates": pixel_candidates_count,
+            "video_pixel_candidates": video_pixel_candidates_count,
+            "video_pixel_backend": video_backend,
             "total_groups": len(groups),
             "image_groups": len(groups) - video_groups,
             "video_groups": video_groups,
+            "byte_groups": len(groups) - pixel_groups,
+            "pixel_groups": pixel_groups,
             "redundant_files": redundant_files,
-            "reclaimable_bytes": reclaimable_total,
-            "reclaimable_human": format_bytes(reclaimable_total),
+            "reclaimable_bytes": 0,
+            "reclaimable_human": "0 B",
             "error_count": len(errors),
             "elapsed_seconds": round(time.perf_counter() - start, 3),
         },
@@ -386,9 +633,11 @@ def export_report_csv(report: dict[str, Any], output_path: str | Path) -> Path:
     out.parent.mkdir(parents=True, exist_ok=True)
     fieldnames = [
         "group_id",
+        "match_type",
         "media_type",
         "role",
         "sha256",
+        "pixel_sha256",
         "path",
         "size_bytes",
         "size_human",
@@ -406,9 +655,11 @@ def export_report_csv(report: dict[str, Any], output_path: str | Path) -> Path:
                 writer.writerow(
                     {
                         "group_id": group["group_id"],
+                        "match_type": group.get("match_type", "exact_bytes"),
                         "media_type": item.get("media_type", "image"),
                         "role": "keep" if item.get("is_recommended_keep") else "duplicate",
                         "sha256": item.get("sha256", ""),
+                        "pixel_sha256": item.get("pixel_sha256", "") or group.get("pixel_sha256", "") or "",
                         "path": item.get("path", ""),
                         "size_bytes": item.get("size", 0),
                         "size_human": item.get("size_human", ""),

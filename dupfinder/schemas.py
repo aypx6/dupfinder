@@ -20,6 +20,7 @@ class ScanRequest(BaseModel):
     folders: list[str] = Field(..., min_length=1)
     recursive: bool = True
     include_videos: bool = True
+    match_pixels: bool = True
     exclude_dirs: list[str] = Field(default_factory=list)
     keep_strategy: Literal["shortest_path", "oldest", "primary_folder"] = DEFAULT_KEEP_STRATEGY
     primary_folder: str | None = None
@@ -60,5 +61,5 @@ class HealthResponse(BaseModel):
     status: str
     version: str
     framework: str = "fastapi"
-    mode: str = "exact_sha256"
+    mode: str = "exact_bytes_and_pixels"
     required_python: str

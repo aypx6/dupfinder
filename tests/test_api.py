@@ -54,7 +54,7 @@ class FastAPIExactDupTestCase(unittest.TestCase):
     def test_exact_scan_rerank_review_and_security(self) -> None:
         health = self.client.get("/api/health")
         self.assertEqual(health.status_code, 200)
-        self.assertEqual(health.json()["mode"], "exact_sha256")
+        self.assertEqual(health.json()["mode"], "exact_bytes_and_pixels")
 
         paths = self.client.get("/openapi.json").json()["paths"]
         self.assertIn("/api/scan", paths)
@@ -176,6 +176,45 @@ class FastAPIExactDupTestCase(unittest.TestCase):
         )
         self.assertEqual(dl.status_code, 200)
         self.assertEqual(dl.json()["batches"][0]["status"], "deleted")
+
+    def test_api_exact_pixel_match_mixed_formats(self) -> None:
+        bmp_copy = self.other / "different_name_copy.bmp"
+        with Image.open(self.f1) as img:
+            img.save(bmp_copy, format="BMP")
+
+        started = self.client.post(
+            "/api/scan",
+            json={"folders": [str(self.imgs), str(self.other)], "match_pixels": True},
+            headers=self.headers,
+        )
+        self.assertEqual(started.status_code, 202)
+        job_id = started.json()["job"]["id"]
+        job = {}
+        for _ in range(50):
+            job = self.client.get(f"/api/jobs/{job_id}").json()
+            if job["status"] != "running":
+                break
+            time.sleep(0.05)
+        self.assertEqual(job["status"], "completed")
+
+        report = self.client.get("/api/status").json()["report"]
+        self.assertEqual(report["summary"]["total_groups"], 1)
+        self.assertEqual(report["summary"]["pixel_groups"], 1)
+        grp = report["groups"][0]
+        self.assertEqual(grp["match_type"], "exact_pixels")
+        self.assertEqual({i["name"] for i in grp["items"]}, {"keep.png", "exact_dup.png", "different_name_copy.bmp"})
+
+        # Moving the BMP drops the group back to exact_bytes (only the two identical PNGs remain).
+        bmp_id = next(i["id"] for i in grp["items"] if i["name"] == "different_name_copy.bmp")
+        mv = self.client.post(
+            "/api/review/move",
+            json={"file_ids": [bmp_id], "review_dir": str(self.review)},
+            headers=self.headers,
+        )
+        self.assertEqual(mv.status_code, 200)
+        rem_grp = mv.json()["report"]["groups"][0]
+        self.assertEqual(rem_grp["match_type"], "exact_bytes")
+        self.assertEqual(mv.json()["report"]["summary"]["pixel_groups"], 0)
 
 
 if __name__ == "__main__":

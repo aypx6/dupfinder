@@ -14,14 +14,20 @@ from .scanner import export_report_csv, export_report_json, scan_exact_duplicate
 def _print_report(report: dict, max_groups: int = 25) -> None:
     s = report["summary"]
     print("=" * 72)
-    print("DupFinder — Exact Duplicate Report (SHA-256)")
+    print("DupFinder — Exact Duplicate Report (Bytes & Pixels, ignores filenames)")
     print("=" * 72)
     print(f"Folders scanned   : {', '.join(s.get('folders', []))}")
-    print(f"Files scanned     : {s['total_scanned']} ({s.get('size_candidates', 0)} same-size candidates)")
+    print(
+        f"Files scanned     : {s['total_scanned']} "
+        f"({s.get('size_candidates', 0)} same-size, {s.get('pixel_candidates', 0)} same-dimension pixel candidates)"
+    )
     print(
         f"Exact copy groups : {s['total_groups']} "
-        f"({s.get('image_groups', 0)} image, {s.get('video_groups', 0)} video)"
+        f"({s.get('image_groups', 0)} image, {s.get('video_groups', 0)} video | "
+        f"{s.get('byte_groups', s['total_groups'])} byte-exact, {s.get('pixel_groups', 0)} pixel-exact)"
     )
+    if s.get("match_pixels", True) and s.get("include_videos", True) and not s.get("video_pixel_backend"):
+        print("Video pixel check : skipped (install `ffmpeg` or `opencv-python-headless` to compare decoded video frames)")
     print(f"Redundant copies  : {s['redundant_files']}")
     print(f"Reclaimable space : {s['reclaimable_human']}")
     print(f"Keep strategy     : {s.get('keep_strategy', DEFAULT_KEEP_STRATEGY)}")
@@ -35,14 +41,24 @@ def _print_report(report: dict, max_groups: int = 25) -> None:
 
     for grp in groups[:max_groups]:
         kind = "VIDEO" if grp["media_type"] == "video" else "IMAGE"
-        print(
-            f"\n[{grp['group_id']}] {kind} · {grp['count']} identical copies · "
-            f"{grp['file_size_human']} each (reclaimable {grp['reclaimable_human']})"
+        match_label = "EXACT PIXELS" if grp.get("match_type") == "exact_pixels" else "EXACT BYTES"
+        size_note = (
+            f"{grp['file_size_human']} each"
+            if grp.get("same_file_size", True)
+            else f"{format_bytes(grp.get('file_size_min', 0))}–{format_bytes(grp.get('file_size_max', 0))}"
         )
-        print(f"  sha256: {grp['sha256'][:16]}…")
+        print(
+            f"\n[{grp['group_id']}] {kind} · {match_label} · {grp['count']} identical copies · "
+            f"{size_note} (reclaimable {grp['reclaimable_human']})"
+        )
+        if grp.get("match_type") == "exact_pixels" and grp.get("pixel_sha256"):
+            print(f"  pixel_sha256: {grp['pixel_sha256'][:16]}…")
+        else:
+            print(f"  sha256: {grp['sha256'][:16]}…")
         for item in grp["items"]:
             role = "KEEP" if item["is_recommended_keep"] else "DUP "
-            print(f"  [{role}] {item['path']}")
+            extra = f" ({item['size_human']}, {item['format']})" if not grp.get("same_file_size", True) else ""
+            print(f"  [{role}] {item['path']}{extra}")
 
     remaining = len(groups) - max_groups
     if remaining > 0:
@@ -71,6 +87,7 @@ def _cmd_scan(args: argparse.Namespace) -> int:
         args.folders,
         recursive=not args.no_recursive,
         include_videos=not args.images_only,
+        match_pixels=not args.bytes_only,
         exclude_dirs=exclude_dirs,
         keep_strategy=args.keep_strategy,
         primary_folder=args.primary_folder,
@@ -159,6 +176,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_scan.add_argument("folders", nargs="+", help="One or more folders to scan.")
     p_scan.add_argument("--no-recursive", action="store_true")
     p_scan.add_argument("--images-only", action="store_true", help="Exclude video files.")
+    p_scan.add_argument(
+        "--bytes-only",
+        action="store_true",
+        help="Skip decoded pixel/frame matching and only compare raw file bytes (SHA-256).",
+    )
     p_scan.add_argument("--exclude", action="append", default=[], metavar="DIR")
     p_scan.add_argument("--keep-strategy", choices=KEEP_STRATEGIES, default=DEFAULT_KEEP_STRATEGY)
     p_scan.add_argument("--primary-folder", default=None)

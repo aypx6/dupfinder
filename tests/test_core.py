@@ -9,7 +9,7 @@ import threading
 import unittest
 from pathlib import Path
 
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, PngImagePlugin
 
 from dupfinder.cli import build_parser
 from dupfinder.config import REQUIRED_PYTHON_VERSION, compute_sha256, enforce_python_version, format_bytes
@@ -17,6 +17,7 @@ from dupfinder.review import delete_review_files, list_review_batches, move_to_r
 from dupfinder.scanner import (
     ScanCancelledError,
     apply_keep_strategy,
+    compute_image_pixel_hash,
     discover_media,
     export_report_csv,
     export_report_json,
@@ -129,12 +130,77 @@ class ExactDupCoreTestCase(unittest.TestCase):
         self.assertEqual(delete_review_files(self.review_dir)["deleted_count"], 1)
         self.assertEqual(list_review_batches(self.review_dir)[0]["status"], "deleted")
 
+    def test_exact_pixels_ignore_title_format_and_metadata(self) -> None:
+        base = Image.new("RGB", (64, 48), (40, 120, 220))
+        ImageDraw.Draw(base).rectangle([8, 8, 52, 40], fill=(240, 210, 60))
+
+        png_a = self.dir_a / "IMG_20250101.png"
+        bmp_b = self.dir_b / "completely_different_title.bmp"
+        meta_png = self.dir_b / "vacation_retagged.png"
+        rgba_png = self.dir_b / "opaque_rgba_copy.png"
+        one_px_diff = self.dir_b / "almost_same.png"
+
+        base.save(png_a, format="PNG")
+        base.save(bmp_b, format="BMP")
+
+        info = PngImagePlugin.PngInfo()
+        info.add_text("Title", "Renamed Vacation Photo")
+        info.add_text("Author", "Someone Else")
+        base.save(meta_png, format="PNG", pnginfo=info)
+
+        base.convert("RGBA").save(rgba_png, format="PNG")
+
+        altered = base.copy()
+        r, g, b = altered.getpixel((0, 0))
+        altered.putpixel((0, 0), (r + 1, g, b))
+        altered.save(one_px_diff, format="PNG")
+
+        # All four exact-pixel copies have different file bytes/SHA-256.
+        self.assertEqual(len({compute_sha256(p) for p in (png_a, bmp_b, meta_png, rgba_png)}), 4)
+
+        # Bytes-only mode finds 0 groups; pixel mode merges all 4 and rejects the 1-pixel edit.
+        bytes_only = scan_exact_duplicates([self.dir_a, self.dir_b], match_pixels=False)
+        self.assertEqual(bytes_only["summary"]["total_groups"], 0)
+
+        report = scan_exact_duplicates([self.dir_a, self.dir_b], match_pixels=True)
+        self.assertEqual(report["summary"]["total_groups"], 1)
+        self.assertEqual(report["summary"]["pixel_groups"], 1)
+        grp = report["groups"][0]
+        self.assertEqual(grp["match_type"], "exact_pixels")
+        self.assertFalse(grp["same_file_size"])
+        self.assertEqual(grp["pixel_sha256"], compute_image_pixel_hash(png_a))
+        self.assertEqual(
+            {i["name"] for i in grp["items"]},
+            {"IMG_20250101.png", "completely_different_title.bmp", "vacation_retagged.png", "opaque_rgba_copy.png"},
+        )
+        expected_reclaim = sum(i["size"] for i in grp["items"] if not i["is_recommended_keep"])
+        self.assertEqual(grp["reclaimable_bytes"], expected_reclaim)
+
+    def test_exact_pixels_handles_exif_orientation(self) -> None:
+        # 40x20 asymmetric image stored upright vs rotated 90° CW with EXIF Orientation=6.
+        upright = Image.new("RGB", (40, 20), (15, 30, 60))
+        ImageDraw.Draw(upright).rectangle([0, 0, 12, 10], fill=(255, 100, 40))
+
+        p1 = self.dir_a / "upright_one.png"
+        p2 = self.dir_b / "exif_rotated_two.png"
+        upright.save(p1, format="PNG")
+
+        rotated_raw = upright.transpose(Image.Transpose.ROTATE_90)
+        exif = rotated_raw.getexif()
+        exif[274] = 6  # Rotate 90° CW on display -> matches upright pixel-for-pixel
+        rotated_raw.save(p2, format="PNG", exif=exif)
+
+        report = scan_exact_duplicates([self.dir_a, self.dir_b], match_pixels=True)
+        self.assertEqual(report["summary"]["total_groups"], 1)
+        self.assertEqual(report["groups"][0]["match_type"], "exact_pixels")
+
     def test_cli_parser(self) -> None:
         self.assertEqual(format_bytes(1536), "1.5 KB")
         p = build_parser()
-        args = p.parse_args(["scan", "/tmp/a", "--images-only", "--keep-strategy", "oldest"])
+        args = p.parse_args(["scan", "/tmp/a", "--images-only", "--bytes-only", "--keep-strategy", "oldest"])
         self.assertEqual(args.command, "scan")
         self.assertTrue(args.images_only)
+        self.assertTrue(args.bytes_only)
         self.assertEqual(args.keep_strategy, "oldest")
 
 

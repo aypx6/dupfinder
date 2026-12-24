@@ -1098,10 +1098,10 @@
     <section id="viewScan" class="hero">
       <div class="hero-eyebrow">
         <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
-        100% Exact Byte-for-Byte Verification
+        Exact Bytes &amp; Pixels · Ignores Filenames
       </div>
       <h1>Clean up exact duplicate <span class="hero-grad">photos &amp; videos</span>.</h1>
-      <p class="lead">Compare across multiple folders at full speed with zero false positives. Extra copies move safely into a reversible quarantine.</p>
+      <p class="lead">Compares real file bytes and decoded pixels across folders—never relies on filenames or titles. Extra copies move safely into a reversible quarantine.</p>
 
       <div class="scanner-card">
         <div class="dropzone">
@@ -1119,6 +1119,7 @@
           <div class="toggle-group">
             <label class="switch-pill"><input type="checkbox" id="recursiveCheck" checked /> Include subfolders</label>
             <label class="switch-pill"><input type="checkbox" id="includeVideosCheck" checked /> Include videos</label>
+            <label class="switch-pill"><input type="checkbox" id="matchPixelsCheck" checked /> Check exact pixels</label>
             <button class="btn btn-ghost btn-sm" id="btnToggleAdv" type="button">Advanced</button>
           </div>
 
@@ -1151,8 +1152,8 @@
           <div class="feature-icon">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"/></svg>
           </div>
-          <h3>3-Stage Speed</h3>
-          <p>Byte size filter, partial blake2b check, then streaming SHA-256 verification skips unique files instantly.</p>
+          <h3>Bytes + Exact Pixels</h3>
+          <p>Byte size, blake2b, and SHA-256 catch identical files fast; pixel hashing catches renamed, re-tagged, or converted exact copies.</p>
         </div>
         <div class="feature-card">
           <div class="feature-icon">
@@ -1469,7 +1470,7 @@
         h("div", { class: "kpi-card" }, [
           h("div", { class: "kpi-label", text: "Exact Groups" }),
           h("div", { class: "kpi-value", text: String(s.total_groups || 0) }),
-          h("div", { class: "kpi-sub", text: `${s.image_groups || 0} image · ${s.video_groups || 0} video` }),
+          h("div", { class: "kpi-sub", text: `${s.image_groups || 0} image · ${s.video_groups || 0} video${s.pixel_groups ? ` · ${s.pixel_groups} pixel` : ""}` }),
         ]),
         h("div", { class: "kpi-card" }, [
           h("div", { class: "kpi-label", text: "Extra Copies" }),
@@ -1479,7 +1480,7 @@
         h("div", { class: "kpi-card" }, [
           h("div", { class: "kpi-label", text: "Reclaimable Space" }),
           h("div", { class: "kpi-value accent", text: s.reclaimable_human || "0 B" }),
-          h("div", { class: "kpi-sub", text: "100% SHA-256 verified" }),
+          h("div", { class: "kpi-sub", text: s.match_pixels === false ? "SHA-256 bytes verified" : "Bytes & pixels verified" }),
         ]),
         h("div", { class: "kpi-card" }, [
           h("div", { class: "kpi-label", text: "Files Scanned" }),
@@ -1543,21 +1544,39 @@
         return;
       }
 
+      if (s.match_pixels !== false && s.include_videos !== false && !s.video_pixel_backend) {
+        root.appendChild(h("div", {
+          style: "margin-bottom: 14px; padding: 10px 14px; border-radius: 10px; border: 1px solid var(--border); background: var(--bg-elev); color: var(--muted); font-size: 12.5px;",
+          text: "Videos are matched by exact file bytes regardless of title. To also compare decoded video frames across re-muxed containers, install ffmpeg or opencv-python-headless.",
+        }));
+      }
+
       const stack = h("div", { class: "groups-stack" });
       for (const grp of groups) {
         const isVideo = grp.media_type === "video";
+        const isPixelMatch = grp.match_type === "exact_pixels";
+        const badgeText = isVideo
+          ? (isPixelMatch ? "Exact Frames" : "Exact Video")
+          : (isPixelMatch ? "Exact Pixels" : "Exact Copy");
+        const badgeCls = isVideo ? "tag-video" : (isPixelMatch ? "tag-warn" : "tag-exact");
+        const sizeLabel = grp.same_file_size === false
+          ? "mixed sizes"
+          : `${grp.file_size_human} each`;
+        const hashValue = isPixelMatch && grp.pixel_sha256 ? grp.pixel_sha256 : grp.sha256;
+        const hashTitle = isPixelMatch && grp.pixel_sha256 ? "Copy full decoded pixel SHA-256 hash" : "Copy full file SHA-256 hash";
+        const hashPrefix = isPixelMatch && grp.pixel_sha256 ? "px " : "";
         const card = h("article", { class: "group-card" }, [
           h("div", { class: "group-head" }, [
             h("div", { class: "group-info" }, [
               h("span", { class: "group-title", text: grp.group_id.replace("grp_", "Group ") }),
-              h("span", { class: `tag ${isVideo ? "tag-video" : "tag-exact"}`, text: isVideo ? "Exact Video" : "Exact Copy" }),
-              h("span", { style: "font-size: 12.5px; color: var(--muted);", text: `${grp.count} copies · ${grp.file_size_human} each · save ${grp.reclaimable_human}` }),
-              grp.sha256 ? h("button", {
+              h("span", { class: `tag ${badgeCls}`, text: badgeText }),
+              h("span", { style: "font-size: 12.5px; color: var(--muted);", text: `${grp.count} copies · ${sizeLabel} · save ${grp.reclaimable_human}` }),
+              hashValue ? h("button", {
                 class: "hash-btn mono",
                 type: "button",
-                title: "Copy full SHA-256 hash",
-                text: grp.sha256.slice(0, 12),
-                onclick: () => navigator.clipboard?.writeText(grp.sha256).then(() => toast("Copied full SHA-256 hash", "ok")),
+                title: hashTitle,
+                text: `${hashPrefix}${hashValue.slice(0, 12)}`,
+                onclick: () => navigator.clipboard?.writeText(hashValue).then(() => toast(isPixelMatch ? "Copied pixel SHA-256 hash" : "Copied full SHA-256 hash", "ok")),
               }) : null,
             ]),
             h("div", { class: "row" }, [
@@ -1603,7 +1622,11 @@
               h("div", { class: "media-name", text: item.name, title: item.path }),
               h("div", { class: "media-path mono", text: item.parent, title: item.path }),
               h("div", { class: "media-foot" }, [
-                h("span", { text: item.width && item.height ? `${item.width}×${item.height}` : (item.format || "FILE") }),
+                h("span", {
+                  text: item.width && item.height
+                    ? (grp.match_type === "exact_pixels" ? `${item.width}×${item.height} · ${item.format || "IMG"}` : `${item.width}×${item.height}`)
+                    : (item.format || "FILE"),
+                }),
                 h("span", { text: item.size_human || "" }),
               ]),
             ]),
@@ -1767,6 +1790,7 @@
             folders: state.folders,
             recursive: el("recursiveCheck").checked,
             include_videos: el("includeVideosCheck").checked,
+            match_pixels: el("matchPixelsCheck").checked,
             exclude_dirs: el("excludeInput").value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean),
             keep_strategy: state.keepStrategy,
             primary_folder: el("primaryFolderInput").value.trim() || null,
@@ -1986,7 +2010,10 @@
       if (!grp) return;
       const l = grp.items.find((i) => i.id === state.compare.leftId) || grp.items[0];
       const r = grp.items.find((i) => i.id === state.compare.rightId) || grp.items[1] || grp.items[0];
-      el("compareTitle").textContent = `${grp.group_id.replace("grp_", "Group ")} · ${grp.file_size_human} identical`;
+      const matchText = grp.match_type === "exact_pixels"
+        ? (grp.media_type === "video" ? "identical decoded frames" : "identical decoded pixels")
+        : `${grp.file_size_human} identical bytes`;
+      el("compareTitle").textContent = `${grp.group_id.replace("grp_", "Group ")} · ${matchText}`;
       renderCompareCol(el("compareLeft"), grp, l.id, "left");
       renderCompareCol(el("compareRight"), grp, r.id, "right");
 
@@ -1994,6 +2021,7 @@
       const rDate = String(r.captured_at || r.modified || "");
       const diff = h("div", { class: "diff-grid" });
       for (const [label, lv, rv, lw, rw] of [
+        ["File size", l.size_human || "—", r.size_human || "—", Boolean(l.size && r.size && l.size < r.size), Boolean(l.size && r.size && r.size < l.size)],
         ["Path length", `${l.path.length} chars`, `${r.path.length} chars`, l.path.length < r.path.length, r.path.length < l.path.length],
         ["Captured", lDate ? lDate.slice(0, 10) : "—", rDate ? rDate.slice(0, 10) : "—", Boolean(lDate && rDate && lDate < rDate), Boolean(lDate && rDate && rDate < lDate)],
         ["Format", l.format || "—", r.format || "—", false, false],
@@ -2040,9 +2068,9 @@
     function exportCsv() {
       if (!state.report) return;
       const esc = (v) => `"${String(v ?? "").replaceAll('"', '""')}"`;
-      const rows = [["group_id", "media_type", "role", "sha256", "path", "size_bytes", "captured_at"].join(",")];
+      const rows = [["group_id", "match_type", "media_type", "role", "sha256", "pixel_sha256", "path", "size_bytes", "captured_at"].join(",")];
       for (const g of state.report.groups || []) {
-        for (const i of g.items || []) rows.push([g.group_id, i.media_type, state.selected.has(i.id) ? "quarantine" : "keep", i.sha256, i.path, i.size, i.captured_at].map(esc).join(","));
+        for (const i of g.items || []) rows.push([g.group_id, g.match_type || "exact_bytes", i.media_type, state.selected.has(i.id) ? "quarantine" : "keep", i.sha256, i.pixel_sha256 || g.pixel_sha256 || "", i.path, i.size, i.captured_at].map(esc).join(","));
       }
       download(rows.join("\n"), "exact-duplicates.csv", "text/csv;charset=utf-8");
     }

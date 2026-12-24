@@ -22,7 +22,7 @@ def enforce_python_version(version_info: tuple[int, ...] | None = None) -> None:
         )
 
 
-SUPPORTED_EXTENSIONS: frozenset[str] = frozenset(
+IMAGE_EXTENSIONS: frozenset[str] = frozenset(
     {
         ".jpg",
         ".jpeg",
@@ -34,6 +34,21 @@ SUPPORTED_EXTENSIONS: frozenset[str] = frozenset(
     }
 )
 
+HEIF_EXTENSIONS: frozenset[str] = frozenset({".heic", ".heif", ".avif"})
+
+VIDEO_EXTENSIONS: frozenset[str] = frozenset(
+    {
+        ".mp4",
+        ".mov",
+        ".mkv",
+        ".avi",
+        ".webm",
+        ".m4v",
+    }
+)
+
+SUPPORTED_EXTENSIONS: frozenset[str] = IMAGE_EXTENSIONS | HEIF_EXTENSIONS
+
 IMAGENET_MEAN: tuple[float, float, float] = (0.485, 0.456, 0.406)
 IMAGENET_STD: tuple[float, float, float] = (0.229, 0.224, 0.225)
 
@@ -43,7 +58,12 @@ DEFAULT_DINOV2_MODEL: str = "dinov2_vits14"
 DINOV2_PATCH_SIZE: int = 14
 DINOV2_MODEL_INFO: dict[str, dict[str, object]] = {
     "dinov2_vits14": {
-        "label": "DINOv2 ViT-Small/14 (Recommended — fast, 384-d)",
+        "label": "DINOv2 ViT-Small/14 (Fast, 384-d)",
+        "embed_dim": 384,
+        "params": "22M",
+    },
+    "dinov2_vits14_reg": {
+        "label": "DINOv2 ViT-Small/14 Reg (Cleaner features, 384-d)",
         "embed_dim": 384,
         "params": "22M",
     },
@@ -52,11 +72,19 @@ DINOV2_MODEL_INFO: dict[str, dict[str, object]] = {
         "embed_dim": 768,
         "params": "86M",
     },
+    "dinov2_vitb14_reg": {
+        "label": "DINOv2 ViT-Base/14 Reg (Best accuracy, 768-d)",
+        "embed_dim": 768,
+        "params": "86M",
+    },
 }
 VALID_DINOV2_MODELS: tuple[str, ...] = tuple(DINOV2_MODEL_INFO.keys())
 VALID_IMAGE_SIZES: tuple[int, ...] = (224, 336, 518)
 DEFAULT_IMAGE_SIZE: int = 224
 DEFAULT_THRESHOLD: float = 0.90
+
+KEEP_STRATEGIES: tuple[str, ...] = ("quality", "sharpest", "oldest", "primary_folder")
+DEFAULT_KEEP_STRATEGY: str = "quality"
 
 
 def format_bytes(num_bytes: int) -> str:

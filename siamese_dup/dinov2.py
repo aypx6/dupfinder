@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from pathlib import Path
 from typing import Callable, Sequence
 
@@ -20,9 +21,32 @@ from .config import (
     resolve_device,
 )
 
+_HEIF_REGISTERED = False
+
+
+def register_heif_support() -> bool:
+    """Register HEIC/HEIF/AVIF Pillow opener when `pillow-heif` is installed."""
+    global _HEIF_REGISTERED
+    if _HEIF_REGISTERED:
+        return True
+    try:
+        import pillow_heif
+
+        pillow_heif.register_heif_opener()
+        _HEIF_REGISTERED = True
+        return True
+    except ImportError:
+        return False
+
+
+def has_heif_support() -> bool:
+    """Return True if `pillow-heif` is available."""
+    return register_heif_support()
+
 
 def load_rgb_image(path: str | Path) -> Image.Image:
-    """Open an image, normalize EXIF orientation, composite alpha on white, and return RGB."""
+    """Open an image (including HEIC/AVIF when supported), normalize EXIF, and return RGB."""
+    register_heif_support()
     with Image.open(path) as img:
         img = ImageOps.exif_transpose(img)
         if getattr(img, "is_animated", False):
@@ -55,8 +79,12 @@ def validate_image_size(image_size: int) -> int:
     return size
 
 
+class ScanCancelledError(RuntimeError):
+    """Raised when a user cancels an active indexing job."""
+
+
 class DINOv2Encoder:
-    """Wraps a pretrained DINOv2 ViT backbone to produce L2-normalized image embeddings."""
+    """Wraps a pretrained DINOv2 ViT backbone to produce L2-normalized embeddings."""
 
     def __init__(
         self,
@@ -94,7 +122,6 @@ class DINOv2Encoder:
         if model_override is not None:
             self.model = model_override
         else:
-            # Downloads official Meta AI DINOv2 weights once into ~/.cache/torch/hub.
             self.model = torch.hub.load(
                 DINOV2_REPO,
                 model_name,
@@ -103,49 +130,77 @@ class DINOv2Encoder:
         self.model.to(self.device)
         self.model.eval()
 
+    def encode_pil_images(
+        self,
+        images: Sequence[Image.Image],
+        *,
+        batch_size: int = 32,
+        cancel_event: threading.Event | None = None,
+    ) -> np.ndarray:
+        """Encode in-memory RGB PIL images into L2-normalized float32 embeddings."""
+        if not images:
+            return np.empty((0, self.embed_dim), dtype=np.float32)
+
+        torch = self._torch
+        use_amp = self.device == "cuda"
+        chunks: list[np.ndarray] = []
+
+        for start in range(0, len(images), max(1, batch_size)):
+            if cancel_event is not None and cancel_event.is_set():
+                raise ScanCancelledError("Scan cancelled by user.")
+            batch = [self.transform(img) for img in images[start : start + batch_size]]
+            x = torch.stack(batch, dim=0).to(self.device, non_blocking=True)
+            with torch.no_grad():
+                with torch.amp.autocast(device_type="cuda", enabled=use_amp):
+                    features = self.model(x)
+            chunks.append(l2_normalize_rows(features.float().cpu().numpy()))
+
+        out = np.concatenate(chunks, axis=0).astype(np.float32)
+        self.embed_dim = int(out.shape[1])
+        return out
+
     def encode_paths(
         self,
         paths: Sequence[Path],
         *,
         batch_size: int = 32,
         on_progress: Callable[[int, int], None] | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> tuple[np.ndarray, list[Path], list[dict[str, str]]]:
         """Batch-extract L2-normalized embeddings for a sequence of image paths."""
         if batch_size < 1:
             raise ValueError("batch_size must be >= 1.")
 
-        torch = self._torch
-        use_amp = self.device == "cuda"
-
         all_vectors: list[np.ndarray] = []
         valid_paths: list[Path] = []
         errors: list[dict[str, str]] = []
 
-        batch_tensors = []
+        batch_imgs: list[Image.Image] = []
         batch_paths: list[Path] = []
         total = len(paths)
 
         def _flush() -> None:
-            if not batch_tensors:
+            if not batch_imgs:
                 return
-            x = torch.stack(batch_tensors, dim=0).to(self.device, non_blocking=True)
-            with torch.no_grad():
-                with torch.amp.autocast(device_type="cuda", enabled=use_amp):
-                    features = self.model(x)
-            vecs = l2_normalize_rows(features.float().cpu().numpy())
+            vecs = self.encode_pil_images(
+                batch_imgs,
+                batch_size=len(batch_imgs),
+                cancel_event=cancel_event,
+            )
             all_vectors.append(vecs)
             valid_paths.extend(batch_paths)
-            batch_tensors.clear()
+            batch_imgs.clear()
             batch_paths.clear()
 
         for idx, path in enumerate(paths, start=1):
+            if cancel_event is not None and cancel_event.is_set():
+                raise ScanCancelledError("Scan cancelled by user.")
             try:
-                img = load_rgb_image(path)
-                batch_tensors.append(self.transform(img))
+                batch_imgs.append(load_rgb_image(path))
                 batch_paths.append(path)
             except (UnidentifiedImageError, OSError, ValueError) as exc:
                 errors.append({"path": str(path), "error": str(exc)})
-            if len(batch_tensors) >= batch_size:
+            if len(batch_imgs) >= batch_size:
                 _flush()
             if on_progress:
                 on_progress(idx, total)

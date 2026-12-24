@@ -129,7 +129,25 @@ class FastAPIBackendTestCase(unittest.TestCase):
         status_res = self.client.get("/api/status")
         self.assertEqual(status_res.status_code, 200)
         self.assertIn("dinov2_vits14", status_res.json()["models"])
+        self.assertIn("dinov2_vits14_reg", status_res.json()["models"])
+        self.assertIn("sharpest", status_res.json()["keep_strategies"])
         self.assertEqual(status_res.json()["default_model"], "dinov2_vits14")
+
+        # Cancel unknown job -> 404
+        self.assertEqual(
+            self.client.post("/api/jobs/nonexistent/cancel", headers=self.headers).status_code,
+            404,
+        )
+
+        # Invalid keep_strategy -> 422
+        self.assertEqual(
+            self.client.post(
+                "/api/find-duplicates",
+                json={"keep_strategy": "bogus"},
+                headers=self.headers,
+            ).status_code,
+            422,
+        )
 
         # Missing CSRF -> 403
         self.assertEqual(
@@ -229,6 +247,35 @@ class FastAPIBackendTestCase(unittest.TestCase):
         self.assertEqual(real_restore.status_code, 200)
         self.assertTrue(self.f2.exists())
         self.assertEqual(real_restore.json()["batches"][0]["status"], "restored")
+
+        # Move again and permanently delete (must require confirm=true).
+        self.client.post(
+            "/api/load-report",
+            json={"report_path": str(self.report_path)},
+            headers=self.headers,
+        )
+        mv2 = self.client.post(
+            "/api/review/move",
+            json={"file_ids": [dup_id], "review_dir": str(self.review), "dry_run": False},
+            headers=self.headers,
+        )
+        b2 = mv2.json()["batches"][0]["batch_id"]
+        self.assertEqual(
+            self.client.post(
+                "/api/review/delete",
+                json={"review_dir": str(self.review), "batch_id": b2, "confirm": False},
+                headers=self.headers,
+            ).status_code,
+            400,
+        )
+        deleted = self.client.post(
+            "/api/review/delete",
+            json={"review_dir": str(self.review), "batch_id": b2, "confirm": True},
+            headers=self.headers,
+        )
+        self.assertEqual(deleted.status_code, 200)
+        self.assertEqual(deleted.json()["delete"]["deleted_count"], 1)
+        self.assertEqual(deleted.json()["batches"][0]["status"], "deleted")
 
 
 if __name__ == "__main__":

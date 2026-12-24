@@ -20,7 +20,12 @@ from siamese_dup.config import (
 )
 from siamese_dup.dinov2 import load_rgb_image, validate_image_size
 from siamese_dup.indexer import discover_images
-from siamese_dup.review import list_review_batches, move_to_review, restore_batch
+from siamese_dup.review import (
+    delete_review_files,
+    list_review_batches,
+    move_to_review,
+    restore_batch,
+)
 
 
 def _make_sample(path: Path, color: tuple[int, int, int] = (40, 120, 220)) -> None:
@@ -113,19 +118,43 @@ class CorePackageTestCase(unittest.TestCase):
         self.assertEqual(len(conflict["errors"]), 1)
         self.assertEqual(f2.read_bytes(), b"replacement")
 
+        # Permanent delete marks batch deleted and removes quarantined copy.
+        deleted = delete_review_files(self.review_dir)
+        self.assertEqual(deleted["deleted_count"], 1)
+        self.assertEqual(list_review_batches(self.review_dir)[0]["status"], "deleted")
+
     def test_cli_parser_dinov2(self) -> None:
         self.assertEqual(format_bytes(1536), "1.5 KB")
         parser = build_parser()
-        args = parser.parse_args(["index", "/tmp/imgs", "--model", "dinov2_vitb14", "--image-size", "336"])
+        args = parser.parse_args(
+            [
+                "index",
+                "/tmp/imgs",
+                "--model",
+                "dinov2_vits14_reg",
+                "--image-size",
+                "336",
+                "--include-videos",
+                "--no-incremental",
+            ]
+        )
         self.assertEqual(args.command, "index")
-        self.assertEqual(args.model, "dinov2_vitb14")
-        self.assertEqual(args.image_size, 336)
+        self.assertEqual(args.model, "dinov2_vits14_reg")
+        self.assertTrue(args.include_videos)
+        self.assertTrue(args.no_incremental)
 
         args_default = parser.parse_args(["index", "/tmp/imgs"])
         self.assertEqual(args_default.model, DEFAULT_DINOV2_MODEL)
 
-        args_find = parser.parse_args(["find-duplicates", "--threshold", "0.92"])
+        args_find = parser.parse_args(
+            ["find-duplicates", "--threshold", "0.92", "--keep-strategy", "sharpest"]
+        )
         self.assertAlmostEqual(args_find.threshold, 0.92)
+        self.assertEqual(args_find.keep_strategy, "sharpest")
+
+        args_del = parser.parse_args(["empty-quarantine", "--review-dir", "/tmp/q", "--yes"])
+        self.assertEqual(args_del.command, "empty-quarantine")
+        self.assertTrue(args_del.yes)
 
 
 if __name__ == "__main__":
